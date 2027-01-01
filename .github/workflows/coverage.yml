@@ -21,12 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      statuses: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust
@@ -42,6 +40,32 @@ jobs:
         run: |
           cargo llvm-cov --no-report
           cargo llvm-cov report --lcov --output-path lcov.info
+
+      - name: Upload LCOV artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: booty/lcov.info
+          retention-days: 1
+
+  upload:
+    needs: coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download LCOV artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lcov
+          path: booty
 
       - name: Coveralls GitHub Action
         uses: coverallsapp/github-action@v2

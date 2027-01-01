@@ -92,7 +92,6 @@ jobs:
     runs-on: windows-latest
     env:
       RUSTUP_TOOLCHAIN: stable
-      MANIFEST: booty/Cargo.toml
     steps:
       - uses: actions/checkout@v7
         with:
@@ -102,4 +101,4 @@ jobs:
         with:
           workspaces: booty
           key: windows-stable
-      - run: cargo test --manifest-path "$MANIFEST"
+      - run: cargo test --manifest-path booty/Cargo.toml
