@@ -52,6 +52,22 @@ pub struct PreparedBoot {
 }
 
 impl PreparedBoot {
+    pub(crate) const fn new(
+        action: BootAction,
+        boot_slot: BootSlot,
+        image: ImageInfo,
+        target: BootTarget,
+        swap_outcome: Option<SwapOutcome>,
+    ) -> Self {
+        Self {
+            action,
+            boot_slot,
+            image,
+            target,
+            swap_outcome,
+        }
+    }
+
     /// Action performed during boot preparation.
     pub const fn action(&self) -> BootAction {
         self.action
@@ -96,6 +112,18 @@ pub struct PreparedPayloadBoot {
 }
 
 impl PreparedPayloadBoot {
+    pub(crate) const fn new(
+        action: BootAction,
+        image: ImageInfo,
+        swap_outcome: Option<SwapOutcome>,
+    ) -> Self {
+        Self {
+            action,
+            image,
+            swap_outcome,
+        }
+    }
+
     /// Action performed during boot preparation.
     pub const fn action(&self) -> BootAction {
         self.action
@@ -342,18 +370,18 @@ pub(crate) fn decide_boot_action(
 
 // The secondary confirmation word alone commits cleanup across a torn
 // primary erase. Never reuse a possibly torn ECC word, even if it reads blank.
-fn clear_committed<F: NorFlash>(
+pub(crate) fn clear_committed<F: NorFlash>(
     flash: &mut F,
-    layout: OffsetSwapLayout,
+    primary: TrailerLayout,
+    secondary: TrailerLayout,
     scratch: &mut [u8],
     resuming: bool,
 ) -> Result<(), Error<F::Error>> {
-    let secondary = layout.secondary_trailer_with_status::<F>()?;
     if !resuming {
         erase_trailer(flash, secondary, scratch)?;
         mark_confirmed(flash, secondary, scratch)?;
     }
-    erase_trailer(flash, layout.primary_trailer_with_status::<F>()?, scratch)?;
+    erase_trailer(flash, primary, scratch)?;
     erase_trailer(flash, secondary, scratch)
 }
 
@@ -369,15 +397,12 @@ pub fn request_upgrade<F: NorFlash>(
     if !matches!(swap_type, SwapType::Test | SwapType::Permanent) {
         return Err(Error::InvalidStatus);
     }
+    let primary = layout.primary_trailer_with_status::<F>()?;
     let secondary = layout.secondary_trailer_with_status::<F>()?;
     match update_state(flash, layout, marker_buffer)? {
-        UpdateState::Confirmed => clear_committed(flash, layout, marker_buffer, false)?,
+        UpdateState::Confirmed => clear_committed(flash, primary, secondary, marker_buffer, false)?,
         UpdateState::Idle => {
-            erase_trailer_unless_blank(
-                flash,
-                layout.primary_trailer_with_status::<F>()?,
-                marker_buffer,
-            )?;
+            erase_trailer_unless_blank(flash, primary, marker_buffer)?;
             erase_trailer_unless_blank(flash, secondary, marker_buffer)?;
         }
         _ => return Err(Error::InvalidStatus),
@@ -696,7 +721,13 @@ pub(crate) fn prepare_with_entry<
         return Err(Error::PolicyRejected);
     }
     if clear_commit {
-        clear_committed(flash, layout, sector_buffer, resuming_cleanup)?;
+        clear_committed(
+            flash,
+            layout.primary_trailer_with_status::<F>()?,
+            layout.secondary_trailer_with_status::<F>()?,
+            sector_buffer,
+            resuming_cleanup,
+        )?;
     }
     Ok(Prepared {
         action,
@@ -939,7 +970,7 @@ fn revert_and_finalize<F: NorFlash>(
 
 // A torn secondary erase can look like copy-done alongside a complete primary
 // ledger; only a surviving swap-type identifies an active forward swap.
-fn has_forward_request(markers: Option<TrailerMarkers>) -> bool {
+pub(crate) fn has_forward_request(markers: Option<TrailerMarkers>) -> bool {
     markers.is_some_and(|m| matches!(m.swap_type, SwapType::Test | SwapType::Permanent))
 }
 
@@ -986,7 +1017,7 @@ fn cleanup_marker(m: TrailerMarkers) -> bool {
 }
 
 impl BootClasses {
-    fn cleanup_pending(self) -> bool {
+    pub(crate) fn cleanup_pending(self) -> bool {
         match self.secondary_status {
             StatusClass::Empty => self.secondary_trailer.markers().is_some_and(cleanup_marker),
             // A completed reverse log survives until the primary trailer is
