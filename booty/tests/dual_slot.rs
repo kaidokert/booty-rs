@@ -844,3 +844,20 @@ fn completed_revert_survives_torn_primary_trailer_erase() {
     assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 1)));
     assert_next_update(&mut flash);
 }
+
+#[test]
+fn permanent_resume_rechecks_installed_bytes_before_commit() {
+    let mut complete = pending_crc(SwapType::Permanent);
+    assert_eq!(boot_crc(&mut complete), Ok((BootAction::SwapPermanent, 2)));
+    // Stop before copy_done, pending, confirmation and request erase.
+    let mut flash = pending_crc(SwapType::Permanent);
+    flash.fail_on_mutation = Some(complete.mutations - 4);
+    assert_eq!(
+        boot_crc(&mut flash),
+        Err(Error::Flash(FlashError::PowerLoss))
+    );
+    flash.fail_on_mutation = None;
+    flash.bytes[IMAGE_HEADER_SIZE + 8] ^= 1;
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::Revert, 1)));
+    assert_next_update(&mut flash);
+}

@@ -35,6 +35,22 @@ pub(crate) fn map_infallible<E>(error: Error<core::convert::Infallible>) -> Erro
     }
 }
 
+impl<E> Error<E> {
+    pub(crate) fn map_flash<E2>(self, map: impl FnOnce(E) -> E2) -> Error<E2> {
+        match self {
+            Self::Flash(error) => Error::Flash(map(error)),
+            Self::BufferTooSmall => Error::BufferTooSmall,
+            Self::InvalidLayout => Error::InvalidLayout,
+            Self::InvalidImage => Error::InvalidImage,
+            Self::PolicyRejected => Error::PolicyRejected,
+            Self::InvalidHash => Error::InvalidHash,
+            Self::InvalidSignature => Error::InvalidSignature,
+            Self::CryptoBackendFailure => Error::CryptoBackendFailure,
+            Self::InvalidStatus => Error::InvalidStatus,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +68,8 @@ mod tests {
             (Error::InvalidStatus, Error::InvalidStatus),
         ] {
             assert_eq!(map_infallible::<u8>(input), expected);
+            assert_eq!(expected.map_flash(u16::from), map_infallible::<u16>(input));
         }
+        assert_eq!(Error::Flash(7u8).map_flash(u16::from), Error::Flash(7u16));
     }
 }

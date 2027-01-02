@@ -425,7 +425,7 @@ pub(crate) fn read_secondary_status_class<F: NorFlash>(
     )
 }
 
-fn read_status_class_at<F: NorFlash>(
+pub(crate) fn read_status_class_at<F: NorFlash>(
     flash: &mut F,
     base: u32,
     sector_count: usize,

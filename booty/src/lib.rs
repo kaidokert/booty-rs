@@ -10,10 +10,12 @@ mod boot;
 mod error;
 mod image;
 mod integrity;
+mod ram_boot;
 mod single_slot;
 mod staging;
 mod swap;
 mod trailer;
+pub mod two_storage;
 mod watchdog;
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ pub mod bootloader {
         SignatureHasher,
     };
     pub use crate::integrity::Crc32Hasher;
+    pub use crate::ram_boot::{PreparedRamBoot, RamDestination, prepare_authenticated_ram_boot};
     pub use crate::single_slot::{MAX_COMMIT_UNIT, SlotWriter};
     pub use crate::swap::{OffsetSwapLayout, SwapOutcome};
     pub use crate::trailer::{Slot, SwapType, marker_buffer_len};
