@@ -8,8 +8,9 @@ use crate::addr::{add_addr, prefix_mut, sector_addr};
 use crate::authentication::ImageVerifier;
 use crate::boot::{
     BootAction, BootClasses, BootDecisionInput, BootSlot, PayloadProbe, PreparedBoot,
-    PreparedPayloadBoot, UpdateState, clear_committed, decide_boot_action,
-    forward_swap_in_progress, has_forward_request, resume_swap_type, update_state_from_classes,
+    PreparedPayloadBoot, UpdateState, clear_committed, decide_boot_action, finalize_install,
+    forward_swap_in_progress, forward_type, has_forward_request, installed_or_rejected,
+    update_state_from_classes,
 };
 use crate::error::map_infallible;
 use crate::image::{
@@ -23,8 +24,7 @@ use crate::swap::{
 };
 use crate::trailer::{
     Slot, SwapType, TRAILER_MAGIC, TrailerClass, TrailerLayout, erase_trailer, mark_confirmed,
-    mark_copy_done, mark_pending, mark_swap_type, marker_buffer_len, read_trailer_class,
-    required_trailer_len,
+    mark_pending, mark_swap_type, marker_buffer_len, read_trailer_class, required_trailer_len,
 };
 
 /// Flash device that produced an I/O error.
@@ -612,8 +612,13 @@ where
             && classes.secondary_trailer == TrailerClass::Erased
             && classes.secondary_status == StatusClass::Empty);
 
-    let action = if clear_commit {
+    let mut action = if clear_commit {
         BootAction::BootPrimary
+    } else if classes.cleanup_allowed()
+        && primary_markers.is_some_and(|m| m.pending && !m.confirmed)
+    {
+        // A torn request erase can accompany a rejected install. Check the backup first.
+        BootAction::Revert
     } else if classes.cleanup_allowed() {
         checked_primary(boot, layout, buffer, hasher, verifier, entry).map_err(boot_error)?;
         if classes.secondary_needs_erase() {
@@ -632,11 +637,7 @@ where
             )
             .map_err(staging_error)?;
         }
-        if primary_markers.is_some_and(|m| m.pending && !m.confirmed) {
-            BootAction::Revert
-        } else {
-            BootAction::BootPrimary
-        }
+        BootAction::BootPrimary
     } else if forward_in_progress {
         BootAction::ResumeSwap
     } else {
@@ -694,6 +695,26 @@ where
         }
     }
 
+    if let Some(kind) = forward_type(action, primary_markers, secondary_markers)? {
+        let outcome = install(boot, staging, layout, chunk, buffer)?;
+        let checked =
+            checked_primary(boot, layout, buffer, hasher, verifier, entry).map_err(boot_error);
+        let accepted = installed_or_rejected(checked)?;
+        finalize_install(
+            staging,
+            layout.primary_trailer::<S>().map_err(map_infallible)?,
+            layout.secondary_trailer::<S>().map_err(map_infallible)?,
+            kind,
+            accepted.is_some(),
+            buffer,
+        )
+        .map_err(staging_error)?;
+        if let Some((image, target)) = accepted {
+            return Ok((action, image, target, Some(outcome)));
+        }
+        action = BootAction::Revert;
+    }
+
     if action == BootAction::Revert && !reverse_in_progress {
         let (offset, size) = layout.backup_area().map_err(map_infallible)?;
         if !staged_image_accepted(
@@ -714,41 +735,17 @@ where
         }
     }
 
-    let outcome = match action {
-        BootAction::BootPrimary | BootAction::RevertRefused => None,
-        BootAction::SwapTest => Some(update_and_finalize(
-            boot,
-            staging,
-            layout,
-            SwapType::Test,
-            chunk,
-            buffer,
-        )?),
-        BootAction::SwapPermanent => Some(update_and_finalize(
-            boot,
-            staging,
-            layout,
-            SwapType::Permanent,
-            chunk,
-            buffer,
-        )?),
-        BootAction::Revert => Some(revert_and_finalize(
+    let outcome = if action == BootAction::Revert {
+        Some(revert_and_finalize(
             boot,
             staging,
             layout,
             reverse_in_progress,
             chunk,
             buffer,
-        )?),
-        BootAction::ResumeSwap => {
-            let swap_type = resume_swap_type(
-                primary_markers,
-                secondary_markers.ok_or(Error::InvalidStatus)?,
-            )?;
-            Some(update_and_finalize(
-                boot, staging, layout, swap_type, chunk, buffer,
-            )?)
-        }
+        )?)
+    } else {
+        None
     };
     let (image, target) =
         checked_primary(boot, layout, buffer, hasher, verifier, entry).map_err(boot_error)?;
@@ -847,11 +844,10 @@ fn staged_image_accepted<S: ReadNorFlash, H: ImageHasher, V: ImageVerifier, E: E
     }
 }
 
-fn update_and_finalize<B: NorFlash, S: NorFlash>(
+fn install<B: NorFlash, S: NorFlash>(
     boot: &mut B,
     staging: &mut S,
     layout: TwoStorageLayout,
-    swap_type: SwapType,
     chunk: usize,
     buffer: &mut [u8],
 ) -> Result<SwapOutcome, TwoStorageError<B, S>> {
@@ -892,17 +888,6 @@ fn update_and_finalize<B: NorFlash, S: NorFlash>(
             mark(staging, base, sector, StatusStep::NewInstalled, buffer)?;
         }
     }
-    mark_copy_done(staging, primary, buffer).map_err(staging_error)?;
-    mark_pending(staging, primary, buffer).map_err(staging_error)?;
-    if swap_type == SwapType::Permanent {
-        mark_confirmed(staging, primary, buffer).map_err(staging_error)?;
-    }
-    erase_trailer(
-        staging,
-        layout.secondary_trailer::<S>().map_err(map_infallible)?,
-        buffer,
-    )
-    .map_err(staging_error)?;
     Ok(SwapOutcome {
         sectors_completed: sectors,
     })

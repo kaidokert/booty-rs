@@ -377,7 +377,11 @@ fn ram_boot_loads_verifies_swaps_reverts_and_rejects_invalid_inputs() {
             base: RAM_BASE,
             ram: &mut ram,
         },
-        |_, _| true,
+        |image, target| {
+            image.offset == l.primary.offset
+                && target.image_base == l.primary.offset
+                && target.vector_table == RAM_BASE
+        },
     )
     .unwrap();
     assert_eq!(swapped.action(), BootAction::SwapTest);
@@ -402,7 +406,11 @@ fn ram_boot_loads_verifies_swaps_reverts_and_rejects_invalid_inputs() {
             base: RAM_BASE,
             ram: &mut ram,
         },
-        |_, _| true,
+        |image, target| {
+            image.offset == l.primary.offset
+                && target.image_base == l.primary.offset
+                && target.vector_table == RAM_BASE
+        },
     )
     .unwrap();
     assert_eq!(reverted.action(), BootAction::Revert);

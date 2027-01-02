@@ -53,6 +53,7 @@ impl PreparedRamBoot {
 
 /// Authenticate, load into `destination.ram`, and re-authenticate a RAM-executed image.
 ///
+/// Policy sees primary flash offsets and the RAM vector address, including during staging and rollback.
 /// Requires byte reads, `destination.ram` immutability through handoff, and board RAM/executable bounds checks in `accept`; rejects [`crate::bootloader::IntegrityOnly`], scrubs the loaded payload prefix on copy or second-pass failure, and needs `sector_buffer` holding `max(IMAGE_HEADER_SIZE, H::HASH_SIZE, 2 + V::MAX_SIGNATURE_SIZE, marker_buffer_len::<F>())`.
 pub fn prepare_authenticated_ram_boot<F: NorFlash, H: SignatureHasher, V: ImageVerifier>(
     flash: &mut F,
@@ -83,6 +84,7 @@ pub fn prepare_authenticated_ram_boot<F: NorFlash, H: SignatureHasher, V: ImageV
         hasher,
         verifier,
         &RamEntry {
+            primary: layout.primary.offset,
             base,
             capacity: ram.len(),
             accept: &accept,
@@ -189,6 +191,7 @@ fn ram_target<E>(base: u32, image: &ImageInfo, payload: &[u8]) -> Result<BootTar
 }
 
 struct RamEntry<'a, P> {
+    primary: u32,
     base: u32,
     capacity: usize,
     accept: &'a P,
@@ -213,10 +216,15 @@ impl<F: ReadNorFlash, P: Fn(&ImageInfo, &BootTarget) -> bool> EntryCheck<F> for 
             return Err(Error::InvalidImage);
         }
         let target = BootTarget {
+            image_base: self.primary,
             vector_table: self.base,
             ..in_slot
         };
-        Ok(((), (self.accept)(image, &target)))
+        let installed = ImageInfo {
+            offset: self.primary,
+            ..*image
+        };
+        Ok(((), (self.accept)(&installed, &target)))
     }
 }
 

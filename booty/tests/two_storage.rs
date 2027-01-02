@@ -6,7 +6,8 @@ use booty::bootloader::image_format::{
     IMAGE_HEADER_SIZE, IMAGE_MAGIC, TLV_HASH_TYPE, TLV_INFO_MAGIC,
 };
 use booty::bootloader::{
-    BootAction, BootSlot, IntegrityOnly, PayloadProbe, Slot, SwapType, TLV_SIGNATURE_TYPE,
+    AuthenticationError, BootAction, BootSlot, ImageVerifier, IntegrityOnly, PayloadProbe, Slot,
+    SwapType, TLV_SIGNATURE_TYPE,
 };
 use booty::two_storage::{
     CandidateReceiver, StorageError, TwoStorageLayout, authenticate_primary_payload, confirm_image,
@@ -51,10 +52,15 @@ impl NorFlashError for FlashError {
     }
 }
 
+fn cuts(count: usize) -> impl Iterator<Item = (usize, bool)> {
+    (0..count).flat_map(|cut| [(cut, false), (cut, true)])
+}
+
 struct FlexFlash<const N: usize, const W: usize, const E: usize> {
     bytes: [u8; N],
     fail_on_mutation: Option<usize>,
     mutations: usize,
+    torn: bool,
 }
 
 impl<const N: usize, const W: usize, const E: usize> FlexFlash<N, W, E> {
@@ -63,6 +69,7 @@ impl<const N: usize, const W: usize, const E: usize> FlexFlash<N, W, E> {
             bytes: [0xff; N],
             fail_on_mutation: None,
             mutations: 0,
+            torn: false,
         }
     }
 
@@ -105,14 +112,29 @@ impl<const N: usize, const W: usize, const E: usize> NorFlash for FlexFlash<N, W
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
         check_erase(self, from, to).map_err(|_| FlashError::Align)?;
-        self.record_mutation()?;
+        if let Err(error) = self.record_mutation() {
+            if self.torn {
+                self.bytes[from as usize..to as usize]
+                    .iter_mut()
+                    .step_by(2)
+                    .for_each(|b| *b = 0xff);
+            }
+            return Err(error);
+        }
         self.bytes[from as usize..to as usize].fill(0xff);
         Ok(())
     }
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
         check_write(self, offset, bytes.len()).map_err(|_| FlashError::Align)?;
-        self.record_mutation()?;
+        if let Err(error) = self.record_mutation() {
+            if self.torn {
+                for (i, byte) in bytes.iter().enumerate() {
+                    self.bytes[offset as usize + i] &= *byte | 0xf0;
+                }
+            }
+            return Err(error);
+        }
         for (i, &byte) in bytes.iter().enumerate() {
             let current = self.bytes[offset as usize + i];
             if byte | current != current {
@@ -756,8 +778,10 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
         .unwrap();
 
         for (fault_boot, total) in [(false, s0.mutations), (true, b0.mutations)] {
-            for cut in 0..total {
+            for (cut, torn) in cuts(total) {
                 let (mut boot, mut staging) = make_pending(swap_type);
+                boot.torn = torn;
+                staging.torn = torn;
                 let expected_err = if fault_boot {
                     boot.fail_on_mutation = Some(cut);
                     Error::Flash(StorageError::Boot(FlashError::PowerLoss))
@@ -790,6 +814,13 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
                     |_, _| true,
                 )
                 .unwrap();
+                // A torn final request erase leaves a completed unconfirmed trial.
+                if torn && !fault_boot && cut + 1 == total && swap_type == SwapType::Test {
+                    assert_eq!(recovered.action(), BootAction::Revert);
+                    assert_eq!(recovered.image().header.version.major, 1);
+                    verify_next_update(&mut boot, &mut staging, l, &v3);
+                    continue;
+                }
                 assert_eq!(recovered.image().header.version.major, 2);
                 let expected_state = if swap_type == SwapType::Permanent {
                     UpdateState::Confirmed
@@ -834,8 +865,10 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
     )
     .unwrap();
     for (fault_boot, total) in [(false, s0.mutations), (true, b0.mutations)] {
-        for cut in 0..total {
+        for (cut, torn) in cuts(total) {
             let (mut boot, mut staging) = make_running_test();
+            boot.torn = torn;
+            staging.torn = torn;
             let expected_err = if fault_boot {
                 boot.fail_on_mutation = Some(cut);
                 Error::Flash(StorageError::Boot(FlashError::PowerLoss))
@@ -896,8 +929,10 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
         |_, _| true,
     )
     .unwrap();
-    for cut in 0..s0.mutations {
+    for (cut, torn) in cuts(s0.mutations) {
         let (mut boot, mut staging) = make_confirmed();
+        boot.torn = torn;
+        staging.torn = torn;
         staging.fail_on_mutation = Some(cut);
         assert_eq!(
             prepare_authenticated_boot(
@@ -924,9 +959,28 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
         .unwrap();
         assert_eq!(recovered.action(), BootAction::BootPrimary);
         assert_eq!(recovered.image().header.version.major, 2);
+        // A torn cleanup marker is retired first. The confirmed primary is still intact.
+        if torn && cut == 1 {
+            assert_eq!(
+                update_state(&mut staging, l, &mut buf),
+                Ok(UpdateState::Confirmed)
+            );
+            let next = prepare_authenticated_boot(
+                &mut boot,
+                &mut staging,
+                l,
+                &mut buf,
+                &mut TestSha256::default(),
+                &mut TestVerifier::default(),
+                |_, _| true,
+            )
+            .unwrap();
+            assert_eq!(next.image().header.version.major, 2);
+        }
         assert_eq!(
             update_state(&mut staging, l, &mut buf),
-            Ok(UpdateState::Idle)
+            Ok(UpdateState::Idle),
+            "cut {cut} torn {torn}"
         );
         verify_next_update(&mut boot, &mut staging, l, &v3);
     }
@@ -976,4 +1030,128 @@ fn two_storage_power_loss_recovers_forward_permanent_revert_and_cleanup() {
         Ok(UpdateState::Idle)
     );
     verify_next_update(&mut boot, &mut staging, l, &v3);
+}
+
+#[test]
+fn rejected_permanent_resume_survives_interrupted_rollback() {
+    let l = layout();
+    let v1 = signed_image(1, PRIMARY_SP, PRIMARY_RESET, b"boot-v1!");
+    let v2 = signed_image(2, PRIMARY_SP, CANDIDATE_RESET, b"boot-v2!");
+    let v3 = signed_image(3, PRIMARY_SP, CANDIDATE_RESET, b"boot-v3!");
+    let run = |boot: &mut BootFlash, staging: &mut StagingFlash| {
+        prepare_authenticated_boot(
+            boot,
+            staging,
+            l,
+            &mut [0; 128],
+            &mut TestSha256::default(),
+            &mut TestVerifier::default(),
+            |_, _| true,
+        )
+    };
+    let interrupted = || {
+        let mut boot = BootFlash::new();
+        let mut staging = StagingFlash::new();
+        boot.program_erased(0, &v1);
+        staging.program_erased(l.candidate_area().0, &v2);
+        request_upgrade(&mut staging, l, SwapType::Permanent, &mut [0; 128]).unwrap();
+        boot.fail_on_mutation = Some(0);
+        assert_eq!(
+            run(&mut boot, &mut staging),
+            Err(Error::Flash(StorageError::Boot(FlashError::PowerLoss)))
+        );
+        boot.fail_on_mutation = None;
+        // The first backup sector is durable. Resume will copy the damaged candidate.
+        staging.bytes[IMAGE_HEADER_SIZE + 8] ^= 1;
+        staging.mutations = 0;
+        (boot, staging)
+    };
+    let (mut boot, mut staging) = interrupted();
+    assert_eq!(
+        run(&mut boot, &mut staging).unwrap().action(),
+        BootAction::Revert
+    );
+    assert_eq!(&boot.bytes[..v1.len()], v1);
+    let count = staging.mutations;
+    for (cut, torn) in cuts(count) {
+        let (mut boot, mut staging) = interrupted();
+        staging.fail_on_mutation = Some(cut);
+        staging.torn = torn;
+        assert_eq!(
+            run(&mut boot, &mut staging),
+            Err(Error::Flash(StorageError::Staging(FlashError::PowerLoss)))
+        );
+        staging.fail_on_mutation = None;
+        let recovered =
+            run(&mut boot, &mut staging).unwrap_or_else(|e| panic!("cut {cut} torn {torn}: {e:?}"));
+        assert_eq!(recovered.image().header.version.major, 1);
+        assert_eq!(&boot.bytes[..v1.len()], v1);
+        assert_eq!(
+            update_state(&mut staging, l, &mut [0; 128]),
+            Ok(UpdateState::Idle)
+        );
+        verify_next_update(&mut boot, &mut staging, l, &v3);
+    }
+}
+
+struct FailInstalledCheck(bool);
+
+impl ImageVerifier for FailInstalledCheck {
+    const SCHEME: Option<u16> = TestVerifier::SCHEME;
+    const MAX_SIGNATURE_SIZE: usize = TestVerifier::MAX_SIGNATURE_SIZE;
+    fn verify(&mut self, digest: &[u8], signature: &[u8]) -> Result<(), AuthenticationError> {
+        if self.0 {
+            return Err(AuthenticationError::BackendFailure);
+        }
+        self.0 = true;
+        TestVerifier::default().verify(digest, signature)
+    }
+}
+
+#[test]
+fn permanent_backend_failure_retries_installed_verification_before_commit() {
+    let l = layout();
+    let mut boot = BootFlash::new();
+    let mut staging = StagingFlash::new();
+    let mut buf = [0; 128];
+    boot.program_erased(0, &signed_image(1, PRIMARY_SP, PRIMARY_RESET, b"boot-v1!"));
+    staging.program_erased(
+        l.candidate_area().0,
+        &signed_image(2, PRIMARY_SP, CANDIDATE_RESET, b"boot-v2!"),
+    );
+    request_upgrade(&mut staging, l, SwapType::Permanent, &mut buf).unwrap();
+    assert_eq!(
+        prepare_authenticated_boot(
+            &mut boot,
+            &mut staging,
+            l,
+            &mut buf,
+            &mut TestSha256::default(),
+            &mut FailInstalledCheck(false),
+            |_, _| true
+        ),
+        Err(Error::CryptoBackendFailure)
+    );
+    assert_eq!(
+        update_state(&mut staging, l, &mut buf),
+        Ok(UpdateState::SwapInProgress)
+    );
+    let writes = boot.mutations;
+    let retry = prepare_authenticated_boot(
+        &mut boot,
+        &mut staging,
+        l,
+        &mut buf,
+        &mut TestSha256::default(),
+        &mut TestVerifier::default(),
+        |_, _| true,
+    )
+    .unwrap();
+    assert_eq!(retry.action(), BootAction::ResumeSwap);
+    assert_eq!(retry.image().header.version.major, 2);
+    assert_eq!(boot.mutations, writes);
+    assert_eq!(
+        update_state(&mut staging, l, &mut buf),
+        Ok(UpdateState::Confirmed)
+    );
 }

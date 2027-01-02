@@ -613,8 +613,13 @@ pub(crate) fn prepare_with_entry<
             && classes.secondary_trailer == TrailerClass::Erased
             && classes.secondary_status == StatusClass::Empty);
 
-    let action = if clear_commit {
+    let mut action = if clear_commit {
         BootAction::BootPrimary
+    } else if classes.cleanup_allowed()
+        && primary_markers.is_some_and(|m| m.pending && !m.confirmed)
+    {
+        // A torn request erase can accompany a rejected install. Check the backup first.
+        BootAction::Revert
     } else if classes.cleanup_allowed() {
         cleanup_corrupt_state(
             flash,
@@ -625,12 +630,7 @@ pub(crate) fn prepare_with_entry<
             verifier,
             entry,
         )?;
-        // A damaged progress log does not cancel a finalized trial.
-        if primary_markers.is_some_and(|m| m.pending && !m.confirmed) {
-            BootAction::Revert
-        } else {
-            BootAction::BootPrimary
-        }
+        BootAction::BootPrimary
     } else if forward_in_progress {
         BootAction::ResumeSwap
     } else {
@@ -660,6 +660,29 @@ pub(crate) fn prepare_with_entry<
         }
     }
 
+    if let Some(kind) = forward_type(action, primary_markers, secondary_markers)? {
+        let outcome = swap_using_offset(flash, layout, sector_buffer)?;
+        let checked = checked_primary(flash, layout, sector_buffer, hasher, verifier, entry);
+        let accepted = installed_or_rejected(checked)?;
+        finalize_install(
+            flash,
+            layout.primary_trailer_with_status::<F>()?,
+            layout.secondary_trailer_with_status::<F>()?,
+            kind,
+            accepted.is_some(),
+            sector_buffer,
+        )?;
+        if let Some((image, target)) = accepted {
+            return Ok(Prepared {
+                action,
+                image,
+                target,
+                swap_outcome: Some(outcome),
+            });
+        }
+        action = BootAction::Revert;
+    }
+
     if action == BootAction::Revert && !reverse_in_progress {
         let source =
             validate_secondary_revert_image(flash, layout, sector_buffer, hasher, verifier)
@@ -670,11 +693,8 @@ pub(crate) fn prepare_with_entry<
             Err(error) => return Err(error),
         };
         if !accepted {
-            let image = validate_primary_image(flash, layout, sector_buffer, hasher, verifier)?;
-            let (target, accepted) = entry.check(flash, &image, sector_buffer)?;
-            if !accepted {
-                return Err(Error::PolicyRejected);
-            }
+            let (image, target) =
+                checked_primary(flash, layout, sector_buffer, hasher, verifier, entry)?;
             return Ok(Prepared {
                 action: BootAction::RevertRefused,
                 image,
@@ -684,42 +704,17 @@ pub(crate) fn prepare_with_entry<
         }
     }
 
-    let swap_outcome = match action {
-        BootAction::BootPrimary | BootAction::RevertRefused => None,
-        BootAction::SwapTest => Some(swap_and_finalize(
-            flash,
-            layout,
-            SwapType::Test,
-            sector_buffer,
-        )?),
-        BootAction::SwapPermanent => Some(swap_and_finalize(
-            flash,
-            layout,
-            SwapType::Permanent,
-            sector_buffer,
-        )?),
-        BootAction::Revert => Some(revert_and_finalize(
+    let swap_outcome = if action == BootAction::Revert {
+        Some(revert_and_finalize(
             flash,
             &layout,
             reverse_in_progress,
             sector_buffer,
-        )?),
-        BootAction::ResumeSwap => {
-            let secondary_markers = secondary_markers.ok_or(Error::InvalidStatus)?;
-            let resumed_type = resume_swap_type(primary_markers, secondary_markers)?;
-            Some(swap_and_finalize(
-                flash,
-                layout,
-                resumed_type,
-                sector_buffer,
-            )?)
-        }
+        )?)
+    } else {
+        None
     };
-    let image = validate_primary_image(flash, layout, sector_buffer, hasher, verifier)?;
-    let (target, accepted) = entry.check(flash, &image, sector_buffer)?;
-    if !accepted {
-        return Err(Error::PolicyRejected);
-    }
+    let (image, target) = checked_primary(flash, layout, sector_buffer, hasher, verifier, entry)?;
     if clear_commit {
         clear_committed(
             flash,
@@ -883,25 +878,68 @@ pub fn read_boot_action<F: NorFlash>(
     decide_boot_action(BootDecisionInput { primary, secondary }).map_err(map_infallible)
 }
 
-fn swap_and_finalize<F: NorFlash>(
+pub(crate) fn forward_type<E>(
+    action: BootAction,
+    primary: Option<TrailerMarkers>,
+    secondary: Option<TrailerMarkers>,
+) -> Result<Option<SwapType>, Error<E>> {
+    match action {
+        BootAction::SwapTest => Ok(Some(SwapType::Test)),
+        BootAction::SwapPermanent => Ok(Some(SwapType::Permanent)),
+        BootAction::ResumeSwap => {
+            resume_swap_type(primary, secondary.ok_or(Error::InvalidStatus)?).map(Some)
+        }
+        BootAction::BootPrimary | BootAction::Revert | BootAction::RevertRefused => Ok(None),
+    }
+}
+
+// Keep the completed ledger and live request on I/O or backend errors so reset retries verification.
+pub(crate) fn installed_or_rejected<T, E>(
+    checked: Result<T, Error<E>>,
+) -> Result<Option<T>, Error<E>> {
+    match checked {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            Error::InvalidImage
+            | Error::InvalidHash
+            | Error::InvalidSignature
+            | Error::PolicyRejected,
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn finalize_install<F: NorFlash>(
+    flash: &mut F,
+    primary: TrailerLayout,
+    secondary: TrailerLayout,
+    kind: SwapType,
+    accepted: bool,
+    scratch: &mut [u8],
+) -> Result<(), Error<F::Error>> {
+    // A rejected install must remain revertible across reset, even for a permanent request.
+    mark_copy_done(flash, primary, scratch)?;
+    mark_pending(flash, primary, scratch)?;
+    if accepted && kind == SwapType::Permanent {
+        mark_confirmed(flash, primary, scratch)?;
+    }
+    erase_trailer(flash, secondary, scratch)
+}
+
+fn checked_primary<F: NorFlash, H: ImageHasher, V: ImageVerifier, E: EntryCheck<F>>(
     flash: &mut F,
     layout: OffsetSwapLayout,
-    swap_type: SwapType,
     sector_buffer: &mut [u8],
-) -> Result<SwapOutcome, Error<F::Error>> {
-    let outcome = swap_using_offset(flash, layout, sector_buffer)?;
-    let primary = layout.primary_trailer_with_status::<F>()?;
-    mark_copy_done(flash, primary, sector_buffer)?;
-    mark_pending(flash, primary, sector_buffer)?;
-    if swap_type == SwapType::Permanent {
-        mark_confirmed(flash, primary, sector_buffer)?;
+    hasher: &mut H,
+    verifier: &mut V,
+    entry: &E,
+) -> Result<(ImageInfo, E::Target), Error<F::Error>> {
+    let image = validate_primary_image(flash, layout, sector_buffer, hasher, verifier)?;
+    let (target, accepted) = entry.check(flash, &image, sector_buffer)?;
+    if !accepted {
+        return Err(Error::PolicyRejected);
     }
-    erase_trailer(
-        flash,
-        layout.secondary_trailer_with_status::<F>()?,
-        sector_buffer,
-    )?;
-    Ok(outcome)
+    Ok((image, target))
 }
 
 fn validate_primary_image<F: NorFlash, H: ImageHasher, V: ImageVerifier>(
