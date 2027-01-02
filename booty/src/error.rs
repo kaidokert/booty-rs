@@ -1,11 +1,11 @@
-/// Errors returned by image validation operations.
+/// Errors returned by bootloader operations.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Error<E> {
     /// Underlying flash driver error.
     Flash(E),
     /// Provided buffer is too small or digest size exceeds 64 bytes.
     BufferTooSmall,
-    /// Image area offset, size, or flash read granularity is invalid.
+    /// Slot, trailer, image-area, or flash geometry is invalid.
     InvalidLayout,
     /// Image header, size, vector table, or TLV structure is malformed.
     InvalidImage,
@@ -17,6 +17,8 @@ pub enum Error<E> {
     InvalidSignature,
     /// Hash or signature backend failed to complete; callers may retry after recovery.
     CryptoBackendFailure,
+    /// Trailer, swap-status, or transfer state is invalid or corrupt.
+    InvalidStatus,
 }
 
 pub(crate) fn map_infallible<E>(error: Error<core::convert::Infallible>) -> Error<E> {
@@ -29,6 +31,7 @@ pub(crate) fn map_infallible<E>(error: Error<core::convert::Infallible>) -> Erro
         Error::InvalidHash => Error::InvalidHash,
         Error::InvalidSignature => Error::InvalidSignature,
         Error::CryptoBackendFailure => Error::CryptoBackendFailure,
+        Error::InvalidStatus => Error::InvalidStatus,
     }
 }
 
@@ -46,6 +49,7 @@ mod tests {
             (Error::InvalidHash, Error::InvalidHash),
             (Error::InvalidSignature, Error::InvalidSignature),
             (Error::CryptoBackendFailure, Error::CryptoBackendFailure),
+            (Error::InvalidStatus, Error::InvalidStatus),
         ] {
             assert_eq!(map_infallible::<u8>(input), expected);
         }
