@@ -49,6 +49,10 @@ impl OffsetSwapLayout {
         self.primary_trailer().base::<F>()
     }
 
+    pub(crate) fn secondary_status_base<F: NorFlash>(self) -> Result<u32, Error<F::Error>> {
+        self.secondary_trailer_with_status::<F>()?.base::<F>()
+    }
+
     pub(crate) const fn primary_trailer(self) -> TrailerLayout {
         TrailerLayout::new(self.primary, self.trailer_size, 0)
     }
@@ -246,6 +250,24 @@ pub enum SectorStatus {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum StatusClass {
+    Empty,
+    InProgress,
+    Complete,
+    Corrupt,
+}
+
+impl StatusClass {
+    pub(crate) const fn is_corrupt(self) -> bool {
+        matches!(self, Self::Corrupt)
+    }
+
+    pub(crate) const fn is_in_progress(self) -> bool {
+        matches!(self, Self::InProgress)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum StatusStep {
     OldSaved,
     NewInstalled,
@@ -269,104 +291,84 @@ impl StatusStep {
 
 /// Execute or resume the offset-swap sector exchange.
 ///
-/// Start a new swap with erased primary status words. Preserve them when resuming.
-/// Checks progress order before mutation. Overwrites `sector_buffer` (at least `WRITE_SIZE` bytes).
+/// Start new swaps with an erased ledger (preserve on resume); `sector_buffer` needs at least `WRITE_SIZE` bytes.
 pub fn swap_using_offset<F: NorFlash>(
     flash: &mut F,
     layout: OffsetSwapLayout,
     sector_buffer: &mut [u8],
 ) -> Result<SwapOutcome, Error<F::Error>> {
-    layout.validate(flash, sector_buffer)?;
-    let status_base = layout.status_base::<F>()?;
+    exchange(flash, layout, sector_buffer, false)
+}
 
-    // Verify monotonic progression (`Complete*, [OldSaved | Pending], Pending*`)
-    // before erasing or copying any sector.
-    let mut seen_incomplete = false;
-    for sector in 0..layout.sector_count {
-        match read_sector_status_at(
-            flash,
-            status_base,
-            layout.sector_count,
-            sector,
-            sector_buffer,
-        )? {
+pub(crate) fn reverse_offset_swap<F: NorFlash>(
+    flash: &mut F,
+    layout: OffsetSwapLayout,
+    sector_buffer: &mut [u8],
+) -> Result<SwapOutcome, Error<F::Error>> {
+    exchange(flash, layout, sector_buffer, true)
+}
+
+fn exchange<F: NorFlash>(
+    flash: &mut F,
+    layout: OffsetSwapLayout,
+    scratch: &mut [u8],
+    reverse: bool,
+) -> Result<SwapOutcome, Error<F::Error>> {
+    layout.validate(flash, scratch)?;
+    let base = if reverse {
+        layout.secondary_status_base::<F>()?
+    } else {
+        layout.status_base::<F>()?
+    };
+    let count = layout.sector_count;
+    let sector_at = |step: usize| {
+        if reverse {
+            count
+                .checked_sub(step.checked_add(1).ok_or(Error::InvalidLayout)?)
+                .ok_or(Error::InvalidLayout)
+        } else {
+            Ok(step)
+        }
+    };
+
+    // Only `Complete*, OldSaved?, Pending*` in copy order is resumable; check
+    // the full ledger before erasing either slot copy of any sector.
+    let mut completed = 0;
+    let mut saved = false;
+    for step in 0..count {
+        match read_sector_status_at(flash, base, count, sector_at(step)?, scratch)? {
+            SectorStatus::Pending => {}
+            _ if step != completed || saved => return Err(Error::InvalidStatus),
             SectorStatus::Complete => {
-                if seen_incomplete {
-                    return Err(Error::InvalidStatus);
-                }
+                completed = step.checked_add(1).ok_or(Error::InvalidLayout)?;
             }
-            SectorStatus::OldSaved => {
-                if seen_incomplete {
-                    return Err(Error::InvalidStatus);
-                }
-                seen_incomplete = true;
-            }
-            SectorStatus::Pending => {
-                seen_incomplete = true;
-            }
+            SectorStatus::OldSaved => saved = true,
         }
     }
 
-    let mut completed: usize = 0;
-    for sector in 0..layout.sector_count {
-        match read_sector_status_at(
-            flash,
-            status_base,
-            layout.sector_count,
-            sector,
-            sector_buffer,
-        )? {
-            SectorStatus::Complete => {
-                completed = completed.checked_add(1).ok_or(Error::InvalidLayout)?;
-            }
-            SectorStatus::Pending => {
-                copy_sector(
-                    flash,
-                    layout.primary_sector(sector)?,
-                    layout.secondary_sector(sector)?,
-                    layout.sector_size,
-                    sector_buffer,
-                )?;
-                mark_status(flash, layout, sector, StatusStep::OldSaved, sector_buffer)?;
-
-                copy_sector(
-                    flash,
-                    layout.secondary_source_sector(sector)?,
-                    layout.primary_sector(sector)?,
-                    layout.sector_size,
-                    sector_buffer,
-                )?;
-                mark_status(
-                    flash,
-                    layout,
-                    sector,
-                    StatusStep::NewInstalled,
-                    sector_buffer,
-                )?;
-                completed = completed.checked_add(1).ok_or(Error::InvalidLayout)?;
-            }
-            SectorStatus::OldSaved => {
-                copy_sector(
-                    flash,
-                    layout.secondary_source_sector(sector)?,
-                    layout.primary_sector(sector)?,
-                    layout.sector_size,
-                    sector_buffer,
-                )?;
-                mark_status(
-                    flash,
-                    layout,
-                    sector,
-                    StatusStep::NewInstalled,
-                    sector_buffer,
-                )?;
-                completed = completed.checked_add(1).ok_or(Error::InvalidLayout)?;
-            }
+    for step in completed..count {
+        let sector = sector_at(step)?;
+        let primary = layout.primary_sector(sector)?;
+        let lower = layout.secondary_sector(sector)?;
+        let upper = layout.secondary_source_sector(sector)?;
+        let (backup, source) = if reverse {
+            (upper, lower)
+        } else {
+            (lower, upper)
+        };
+        if !saved {
+            copy_sector(flash, primary, backup, layout.sector_size, scratch)?;
+            let word = status_word::<F>(base, sector, StatusStep::OldSaved)?;
+            mark_status_at(flash, word, StatusStep::OldSaved, scratch)?;
         }
+        saved = false;
+        copy_sector(flash, source, primary, layout.sector_size, scratch)?;
+        let word = status_word::<F>(base, sector, StatusStep::NewInstalled)?;
+        mark_status_at(flash, word, StatusStep::NewInstalled, scratch)?;
     }
 
     Ok(SwapOutcome {
-        sectors_completed: completed,
+        sectors_completed: count,
     })
 }
 
@@ -391,6 +393,74 @@ pub fn read_sector_status<F: NorFlash>(
         sector,
         scratch,
     )
+}
+
+pub(crate) fn read_status_class<F: NorFlash>(
+    flash: &mut F,
+    layout: OffsetSwapLayout,
+    scratch: &mut [u8],
+) -> Result<StatusClass, Error<F::Error>> {
+    layout.validate(flash, scratch)?;
+    read_status_class_at(
+        flash,
+        layout.status_base::<F>()?,
+        layout.sector_count,
+        scratch,
+        false,
+    )
+}
+
+pub(crate) fn read_secondary_status_class<F: NorFlash>(
+    flash: &mut F,
+    layout: OffsetSwapLayout,
+    scratch: &mut [u8],
+) -> Result<StatusClass, Error<F::Error>> {
+    layout.validate(flash, scratch)?;
+    read_status_class_at(
+        flash,
+        layout.secondary_status_base::<F>()?,
+        layout.sector_count,
+        scratch,
+        true,
+    )
+}
+
+fn read_status_class_at<F: NorFlash>(
+    flash: &mut F,
+    base: u32,
+    sector_count: usize,
+    scratch: &mut [u8],
+    reverse: bool,
+) -> Result<StatusClass, Error<F::Error>> {
+    let mut completed = 0;
+    let mut saved = false;
+    for step in 0..sector_count {
+        let sector = if reverse {
+            sector_count
+                .checked_sub(step.checked_add(1).ok_or(Error::InvalidLayout)?)
+                .ok_or(Error::InvalidLayout)?
+        } else {
+            step
+        };
+        match read_sector_status_at(flash, base, sector_count, sector, scratch) {
+            Ok(SectorStatus::Pending) => {}
+            Ok(_) if step != completed || saved => return Ok(StatusClass::Corrupt),
+            Ok(SectorStatus::Complete) => {
+                completed = step.checked_add(1).ok_or(Error::InvalidLayout)?;
+            }
+            Ok(SectorStatus::OldSaved) => saved = true,
+            Err(Error::InvalidStatus) => return Ok(StatusClass::Corrupt),
+            Err(error) => return Err(error),
+        }
+    }
+
+    if completed == 0 && !saved {
+        Ok(StatusClass::Empty)
+    } else if completed == sector_count && !saved {
+        Ok(StatusClass::Complete)
+    } else {
+        Ok(StatusClass::InProgress)
+    }
 }
 
 pub(crate) fn read_sector_status_at<F: NorFlash>(
@@ -430,10 +500,8 @@ fn copy_sector<F: NorFlash>(
     let to_end = add_addr(to, sector_size)?;
     flash.erase(to, to_end).map_err(Error::Flash)?;
 
+    // layout.validate guarantees buffer.len() >= WRITE_SIZE > 0.
     let chunk_size = buffer.len() - (buffer.len() % F::WRITE_SIZE);
-    if chunk_size == 0 {
-        return Err(Error::BufferTooSmall);
-    }
 
     let mut copied = 0;
     while copied < sector_size {
@@ -465,21 +533,22 @@ fn read_marker_at<F: NorFlash>(
     let word = prefix_mut(scratch, F::WRITE_SIZE)?;
     flash.read(offset, word).map_err(Error::Flash)?;
     let first = read_byte(word, 0)?;
-    // Reject non-erased padding when byte 0 is still erased so a corrupt word
-    // cannot look Pending and fail NOR programming after erasing a sector.
-    if first == ERASED
-        && word
-            .get(1..)
-            .ok_or(Error::InvalidLayout)?
-            .iter()
-            .any(|&byte| byte != ERASED)
-    {
+    // Reject non-erased padding and words whose target marker bit was cleared
+    // (such as 0x00 NOR erase pre-program artifacts), while still tolerating
+    // torn 1->0 writes of the expected marker on non-ECC flash.
+    let padding_dirty = word
+        .get(1..)
+        .ok_or(Error::InvalidLayout)?
+        .iter()
+        .any(|&byte| byte != ERASED);
+    if padding_dirty || (first != ERASED && (first & step.marker()) == 0) {
         return Err(Error::InvalidStatus);
     }
     Ok(first)
 }
 
-pub(crate) fn mark_status<F: NorFlash>(
+#[cfg(test)]
+fn mark_status<F: NorFlash>(
     flash: &mut F,
     layout: OffsetSwapLayout,
     sector: usize,
@@ -563,7 +632,6 @@ mod tests {
         assert_eq!(p_trailer.status_size, WRITE * 4);
         assert_eq!(s_trailer.slot, layout.secondary);
 
-        // Oversized slots still advertise only the swappable `sector_count * sector_size` area.
         let padded = OffsetSwapLayout::new(
             Slot::new(0, SECTOR * 6),
             Slot::new((SECTOR * 6) as u32, SECTOR * 7),
@@ -606,6 +674,10 @@ mod tests {
         let mut scratch = [0; SECTOR];
 
         assert_eq!(
+            read_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::Empty)
+        );
+        assert_eq!(
             read_sector_status(&mut flash, layout, 0, &mut scratch),
             Ok(SectorStatus::Pending)
         );
@@ -618,7 +690,6 @@ mod tests {
             Err(Error::BufferTooSmall)
         );
 
-        // Torn non-exact first byte still decodes as OldSaved.
         let s0_old = status_word::<MemFlash<256>>(
             layout.status_base::<MemFlash<256>>().unwrap(),
             0,
@@ -629,6 +700,10 @@ mod tests {
         assert_eq!(
             read_sector_status(&mut flash, layout, 0, &mut scratch),
             Ok(SectorStatus::OldSaved)
+        );
+        assert_eq!(
+            read_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::InProgress)
         );
 
         mark_status(
@@ -643,6 +718,10 @@ mod tests {
             read_sector_status(&mut flash, layout, 0, &mut scratch),
             Ok(SectorStatus::Complete)
         );
+        assert_eq!(
+            read_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::InProgress)
+        );
 
         mark_status(
             &mut flash,
@@ -656,13 +735,64 @@ mod tests {
             read_sector_status(&mut flash, layout, 1, &mut scratch),
             Err(Error::InvalidStatus)
         );
+        assert_eq!(
+            read_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::Corrupt)
+        );
 
-        // Corrupt padding byte while byte 0 is erased must report InvalidStatus.
         let mut flash = MemFlash::<256>::new();
         flash.program_erased(s0_old, &[ERASED, 0x00, ERASED, ERASED]);
         assert_eq!(
             read_sector_status(&mut flash, layout, 0, &mut scratch),
             Err(Error::InvalidStatus)
+        );
+
+        for corrupt_word in [[0x00, 0x00, 0x00, 0x00], [0x00, ERASED, ERASED, ERASED]] {
+            let mut flash = MemFlash::<256>::new();
+            flash.program_erased(s0_old, &corrupt_word);
+            assert_eq!(
+                read_sector_status(&mut flash, layout, 0, &mut scratch),
+                Err(Error::InvalidStatus)
+            );
+            assert_eq!(
+                read_status_class(&mut flash, layout, &mut scratch),
+                Ok(StatusClass::Corrupt)
+            );
+        }
+
+        // Non-monotonic forward ledger (sector 1 complete while sector 0 pending) is Corrupt.
+        let mut flash = MemFlash::<256>::new();
+        mark_status(&mut flash, layout, 1, StatusStep::OldSaved, &mut scratch).unwrap();
+        mark_status(
+            &mut flash,
+            layout,
+            1,
+            StatusStep::NewInstalled,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            read_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::Corrupt)
+        );
+
+        // Forward-ordered ledger in secondary (sector 0 complete, sector 1 pending) is Corrupt for reverse.
+        let mut flash = MemFlash::<256>::new();
+        let sec_base = layout.secondary_status_base::<MemFlash<256>>().unwrap();
+        let sec_s0_old = status_word::<MemFlash<256>>(sec_base, 0, StatusStep::OldSaved).unwrap();
+        let sec_s0_new =
+            status_word::<MemFlash<256>>(sec_base, 0, StatusStep::NewInstalled).unwrap();
+        mark_status_at(&mut flash, sec_s0_old, StatusStep::OldSaved, &mut scratch).unwrap();
+        mark_status_at(
+            &mut flash,
+            sec_s0_new,
+            StatusStep::NewInstalled,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            read_secondary_status_class(&mut flash, layout, &mut scratch),
+            Ok(StatusClass::Corrupt)
         );
     }
 
@@ -698,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn swaps_and_resumes_with_small_and_full_buffers() {
+    fn swaps_reverses_and_resumes_with_small_and_full_buffers() {
         let layout = test_layout();
         let mut flash = MemFlash::<256>::new();
         let primary_s0 = [0x11u8; SECTOR];
@@ -717,6 +847,10 @@ mod tests {
                 sectors_completed: 2
             })
         );
+        assert_eq!(
+            read_status_class(&mut flash, layout, &mut buf),
+            Ok(StatusClass::Complete)
+        );
         assert_eq!(&flash.bytes[0..SECTOR], &secondary_s0);
         assert_eq!(&flash.bytes[SECTOR..SECTOR * 2], &secondary_s1);
         assert_eq!(&flash.bytes[SECTOR * 5..SECTOR * 6], &primary_s0);
@@ -728,6 +862,21 @@ mod tests {
                 sectors_completed: 2
             })
         );
+
+        assert_eq!(
+            reverse_offset_swap(&mut flash, layout, &mut buf),
+            Ok(SwapOutcome {
+                sectors_completed: 2
+            })
+        );
+        assert_eq!(
+            read_secondary_status_class(&mut flash, layout, &mut buf),
+            Ok(StatusClass::Complete)
+        );
+        assert_eq!(&flash.bytes[0..SECTOR], &primary_s0);
+        assert_eq!(&flash.bytes[SECTOR..SECTOR * 2], &primary_s1);
+        assert_eq!(&flash.bytes[SECTOR * 6..SECTOR * 7], &secondary_s0);
+        assert_eq!(&flash.bytes[SECTOR * 7..SECTOR * 8], &secondary_s1);
 
         let mut flash = MemFlash::<256>::new();
         flash.program_erased(0, &primary_s0);

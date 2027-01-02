@@ -9,44 +9,11 @@ use crate::image::{
     BootTarget, IMAGE_HEADER_SIZE, ImageHasher, ImageInfo, SignatureHasher, TLV_ENTRY_SIZE,
     TLV_INFO_SIZE,
 };
+use crate::staging::write_chunk;
 use crate::{ERASED, Error};
 
 /// Maximum flash write unit held back until validation succeeds.
 pub const MAX_COMMIT_UNIT: usize = IMAGE_HEADER_SIZE;
-
-pub(crate) fn write_chunk<F: NorFlash>(
-    flash: &mut F,
-    at: u32,
-    body: &[u8],
-    scratch: &mut [u8],
-) -> Result<(), Error<F::Error>> {
-    let remainder = body
-        .len()
-        .checked_rem(F::WRITE_SIZE)
-        .ok_or(Error::InvalidLayout)?;
-    let aligned = body
-        .len()
-        .checked_sub(remainder)
-        .ok_or(Error::InvalidImage)?;
-    let tail = body.get(aligned..).ok_or(Error::BufferTooSmall)?;
-    if !tail.is_empty() && scratch.len() < F::WRITE_SIZE {
-        return Err(Error::BufferTooSmall);
-    }
-    if aligned != 0 {
-        flash
-            .write(at, prefix(body, aligned)?)
-            .map_err(Error::Flash)?;
-    }
-    if !tail.is_empty() {
-        let word = prefix_mut(scratch, F::WRITE_SIZE)?;
-        word.fill(ERASED);
-        copy_prefix(word, tail)?;
-        flash
-            .write(add_addr(at, aligned)?, word)
-            .map_err(Error::Flash)?;
-    }
-    Ok(())
-}
 
 /// Sequential single-slot overwrite that programs the first write unit last.
 pub struct SlotWriter<'a, F: NorFlash> {
@@ -59,10 +26,9 @@ pub struct SlotWriter<'a, F: NorFlash> {
 }
 
 impl<'a, F: NorFlash> SlotWriter<'a, F> {
-    /// Authorize the transfer before calling `begin`. It erases the pages
-    /// covering `length` bytes at `offset` before verification, without rollback.
+    /// Erase pages covering `length` bytes in `[offset, offset + size)` without rollback; caller must authorize first.
     ///
-    /// Requires byte reads, erased bytes of `0xFF`, and erase pages divisible by `WRITE_SIZE <= MAX_COMMIT_UNIT`.
+    /// Requires byte reads, NOR flash whose erased state is `0xFF`, and erase pages divisible by `WRITE_SIZE <= MAX_COMMIT_UNIT`.
     pub fn begin(
         flash: &'a mut F,
         offset: u32,
@@ -141,9 +107,9 @@ impl<'a, F: NorFlash> SlotWriter<'a, F> {
         Ok(())
     }
 
-    /// Check integrity and board policy, then program the withheld first write unit.
+    /// Check integrity and board RAM/executable bounds in `validate`, then program the first write unit.
     ///
-    /// Accepts unsigned images; uses the scratch requirements of [`crate::bootloader::prepare_single_image_boot`].
+    /// Accepts unsigned images; `scratch` needs `max(IMAGE_HEADER_SIZE, H::HASH_SIZE)`.
     pub fn finish<H: ImageHasher>(
         self,
         scratch: &mut [u8],
@@ -153,9 +119,9 @@ impl<'a, F: NorFlash> SlotWriter<'a, F> {
         self.commit_image(scratch, hasher, &mut IntegrityOnly, validate)
     }
 
-    /// Check digest, signature, and board policy before programming the withheld first write unit.
+    /// Check digest, signature, and board RAM/executable bounds in `validate`, then program the first write unit.
     ///
-    /// Rejects [`IntegrityOnly`]; uses the scratch requirements of [`crate::bootloader::prepare_authenticated_single_image_boot`].
+    /// Rejects [`IntegrityOnly`]; `scratch` needs `max(IMAGE_HEADER_SIZE, H::HASH_SIZE, 2 + V::MAX_SIGNATURE_SIZE)`.
     pub fn finish_authenticated<H: SignatureHasher, V: ImageVerifier>(
         self,
         scratch: &mut [u8],
@@ -386,7 +352,6 @@ mod tests {
         );
         assert_eq!(flash.bytes[..WRITE], [ERASED; WRITE]);
 
-        // Unaligned slot size and write past declared length are rejected.
         let mut flash = MemFlash::<128>::new();
         assert_eq!(
             SlotWriter::begin(&mut flash, 0, SECTOR + 1, 64).err(),
