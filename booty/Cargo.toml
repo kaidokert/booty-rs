@@ -2,5 +2,11 @@
 name = "booty"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+description = "Bootloader for embedded devices"
+repository = "https://github.com/kaidokert/booty-rs"
+categories = ["embedded", "no-std"]
+keywords = ["bootloader", "firmware", "embedded", "nor-flash"]
 
 [dependencies]
+embedded-storage = "0.3.1"
