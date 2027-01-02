@@ -388,27 +388,14 @@ fn rejects_bad_candidates_integrity_only_and_handles_revert_refused() {
 #[test]
 fn power_loss_recovery_across_forward_swap_and_revert() {
     let l = layout();
-    let img_v1 = crc_image(1, PRIMARY_RESET);
-    let img_v2 = crc_image(2, SECONDARY_RESET);
-
-    let make_pending = |swap_type| {
-        let mut flash = SimFlash::new();
-        let mut buf = [0u8; 128];
-        flash.program_erased(0, &img_v1);
-        flash.program_erased(l.secondary_offset_image_area().unwrap().0, &img_v2);
-        request_upgrade(&mut flash, l, swap_type, &mut buf).unwrap();
-        flash.mutations = 0;
-        flash
-    };
-
     for swap_type in [SwapType::Test, SwapType::Permanent] {
-        let mut baseline = make_pending(swap_type);
+        let mut baseline = pending_crc(swap_type);
         let mut buf = [0u8; 128];
         prepare_boot(&mut baseline, l, &mut buf, &mut Crc32Hasher::default()).unwrap();
         let total_mutations = baseline.mutations;
 
         for cut in 0..total_mutations {
-            let mut flash = make_pending(swap_type);
+            let mut flash = pending_crc(swap_type);
             flash.fail_on_mutation = Some(cut);
             let err = prepare_boot(&mut flash, l, &mut buf, &mut Crc32Hasher::default());
             assert_eq!(err, Err(Error::Flash(FlashError::PowerLoss)));
@@ -427,7 +414,7 @@ fn power_loss_recovery_across_forward_swap_and_revert() {
     }
 
     let make_running_test = || {
-        let mut flash = make_pending(SwapType::Test);
+        let mut flash = pending_crc(SwapType::Test);
         let mut buf = [0u8; 128];
         prepare_boot(&mut flash, l, &mut buf, &mut Crc32Hasher::default()).unwrap();
         flash.mutations = 0;
@@ -675,4 +662,159 @@ fn confirm_image_guards_state_and_corrupt_trailers_recover_safely() {
         Ok(UpdateState::Confirmed)
     );
     confirm_image(&mut flash_perm, l, &mut buf).unwrap();
+}
+
+fn pending_crc(kind: SwapType) -> SimFlash {
+    let mut flash = SimFlash::new();
+    let l = layout();
+    flash.program_erased(0, &crc_image(1, PRIMARY_RESET));
+    flash.program_erased(
+        l.secondary_offset_image_area().unwrap().0,
+        &crc_image(2, SECONDARY_RESET),
+    );
+    request_upgrade(&mut flash, l, kind, &mut [0; 128]).unwrap();
+    flash.mutations = 0;
+    flash
+}
+
+fn boot_crc(flash: &mut SimFlash) -> Result<(BootAction, u8), Error<FlashError>> {
+    let boot = prepare_boot(flash, layout(), &mut [0; 128], &mut Crc32Hasher::default())?;
+    Ok((boot.action(), boot.image().header.version.major))
+}
+
+fn assert_next_update(flash: &mut SimFlash) {
+    let mut buf = [0; 128];
+    assert_eq!(
+        update_state(flash, layout(), &mut buf),
+        Ok(UpdateState::Idle)
+    );
+    let next = crc_image(3, SECONDARY_RESET);
+    let mut rx = StagedUpdate::begin(flash, layout(), next.len(), &mut buf).unwrap();
+    rx.write(&next, &mut buf).unwrap();
+    rx.finish(&mut buf, &mut Crc32Hasher::default()).unwrap();
+    assert_eq!(boot_crc(flash), Ok((BootAction::SwapTest, 3)));
+    confirm_image(flash, layout(), &mut buf).unwrap();
+    assert_eq!(boot_crc(flash), Ok((BootAction::BootPrimary, 3)));
+    assert_eq!(
+        update_state(flash, layout(), &mut buf),
+        Ok(UpdateState::Idle)
+    );
+}
+
+#[test]
+fn committed_cleanup_survives_interrupted_writes_and_erases() {
+    use booty::bootloader::inspect::read_boot_action;
+    let l = layout();
+    let primary = l.primary_trailer_with_status::<SimFlash>().unwrap();
+    let secondary = l.secondary_trailer_with_status::<SimFlash>().unwrap();
+    let mut buf = [0; 128];
+    for kind in [SwapType::Test, SwapType::Permanent] {
+        // Stop before each mutation, then simulate a partially programmed or erased word.
+        for cut in 0..4 {
+            let mut flash = pending_crc(kind);
+            boot_crc(&mut flash).unwrap();
+            if kind == SwapType::Test {
+                confirm_image(&mut flash, l, &mut buf).unwrap();
+            }
+            flash.fail_on_mutation = Some(flash.mutations + cut);
+            assert_eq!(
+                boot_crc(&mut flash),
+                Err(Error::Flash(FlashError::PowerLoss))
+            );
+            flash.fail_on_mutation = None;
+            let marker = secondary.image_ok_offset::<SimFlash>().unwrap() as usize;
+            match cut {
+                1 | 3 => flash.bytes[marker] = 0x7f,
+                2 => {
+                    // Only confirmation disappeared. The old image is still bootable.
+                    flash.bytes[primary.image_ok_offset::<SimFlash>().unwrap() as usize] = 0xff;
+                    assert_eq!(
+                        read_boot_action(&mut flash, primary, secondary, &mut buf),
+                        Ok(BootAction::BootPrimary)
+                    );
+                    assert!(matches!(
+                        StagedUpdate::begin(&mut flash, l, 60, &mut buf),
+                        Err(Error::InvalidStatus)
+                    ));
+                    // Another cut during recovery must keep the cleanup marker.
+                    flash.fail_on_mutation = Some(flash.mutations);
+                    assert_eq!(
+                        boot_crc(&mut flash),
+                        Err(Error::Flash(FlashError::PowerLoss))
+                    );
+                    flash.fail_on_mutation = None;
+                }
+                _ => {}
+            }
+            for _ in 0..2 {
+                assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 2)));
+            }
+            assert_next_update(&mut flash);
+        }
+    }
+}
+
+#[test]
+fn interrupted_request_from_confirmed_preserves_the_commit() {
+    let mut flash = pending_crc(SwapType::Permanent);
+    boot_crc(&mut flash).unwrap();
+    let l = layout();
+    flash.fail_on_mutation = Some(flash.mutations + 2);
+    assert_eq!(
+        request_upgrade(&mut flash, l, SwapType::Test, &mut [0; 128]),
+        Err(Error::Flash(FlashError::PowerLoss))
+    );
+    flash.fail_on_mutation = None;
+    let primary = l.primary_trailer_with_status::<SimFlash>().unwrap();
+    let secondary = l.secondary_trailer_with_status::<SimFlash>().unwrap();
+    let commit = primary.image_ok_offset::<SimFlash>().unwrap() as usize;
+    let backup = secondary.image_ok_offset::<SimFlash>().unwrap() as usize;
+    assert_ne!(flash.bytes[commit], 0xff);
+    assert_eq!(flash.bytes[backup], flash.bytes[commit]);
+    flash.bytes[commit] = 0xff;
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 2)));
+    assert_next_update(&mut flash);
+}
+
+#[test]
+fn damaged_primary_progress_preserves_trial_rollback() {
+    let mut flash = pending_crc(SwapType::Test);
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::SwapTest, 2)));
+    // NewInstalled survives without OldSaved.
+    flash.bytes[layout().status_base::<SimFlash>().unwrap() as usize] = 0xff;
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::Revert, 1)));
+    assert_next_update(&mut flash);
+}
+
+#[test]
+fn retire_stale_request_before_erasing_corrupt_progress() {
+    for kind in [SwapType::Test, SwapType::Permanent] {
+        let mut flash = pending_crc(kind);
+        let status = layout().status_base::<SimFlash>().unwrap() as usize;
+        // Stop after all copies but before the first primary finalization write.
+        let mut baseline = pending_crc(kind);
+        boot_crc(&mut baseline).unwrap();
+        let finalize = if kind == SwapType::Test { 3 } else { 4 };
+        flash.fail_on_mutation = Some(baseline.mutations - finalize);
+        assert_eq!(
+            boot_crc(&mut flash),
+            Err(Error::Flash(FlashError::PowerLoss))
+        );
+        flash.mutations = 0;
+        flash.bytes[status] = 0xff;
+        flash.fail_on_mutation = Some(1);
+        assert_eq!(
+            boot_crc(&mut flash),
+            Err(Error::Flash(FlashError::PowerLoss))
+        );
+        flash.fail_on_mutation = None;
+        assert_ne!(flash.bytes[status + WRITE], 0xff);
+        assert_eq!(
+            &flash.bytes[CAPACITY - TRAILER_SIZE..],
+            &[0xff; TRAILER_SIZE]
+        );
+        assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 2)));
+        assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 2)));
+        assert_next_update(&mut flash);
+    }
 }

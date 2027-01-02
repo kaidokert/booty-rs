@@ -340,9 +340,26 @@ pub(crate) fn decide_boot_action(
     }
 }
 
+// The secondary confirmation word alone commits cleanup across a torn
+// primary erase. Never reuse a possibly torn ECC word, even if it reads blank.
+fn clear_confirmed<F: NorFlash>(
+    flash: &mut F,
+    layout: OffsetSwapLayout,
+    scratch: &mut [u8],
+    resuming: bool,
+) -> Result<(), Error<F::Error>> {
+    let secondary = layout.secondary_trailer_with_status::<F>()?;
+    if !resuming {
+        erase_trailer(flash, secondary, scratch)?;
+        mark_confirmed(flash, secondary, scratch)?;
+    }
+    erase_trailer(flash, layout.primary_trailer_with_status::<F>()?, scratch)?;
+    erase_trailer(flash, secondary, scratch)
+}
+
 /// Mark the secondary slot pending for a [`SwapType::Test`] or [`SwapType::Permanent`] upgrade.
 ///
-/// Requires [`UpdateState::Idle`] or [`UpdateState::Confirmed`]; leaves already-blank trailers unerased and needs `marker_buffer.len() >= marker_buffer_len::<F>()`.
+/// Requires [`UpdateState::Idle`] or [`UpdateState::Confirmed`]; needs `marker_buffer.len() >= marker_buffer_len::<F>()`.
 pub fn request_upgrade<F: NorFlash>(
     flash: &mut F,
     layout: OffsetSwapLayout,
@@ -352,17 +369,19 @@ pub fn request_upgrade<F: NorFlash>(
     if !matches!(swap_type, SwapType::Test | SwapType::Permanent) {
         return Err(Error::InvalidStatus);
     }
-    if !matches!(
-        update_state(flash, layout, marker_buffer)?,
-        UpdateState::Idle | UpdateState::Confirmed
-    ) {
-        return Err(Error::InvalidStatus);
-    }
-
-    let primary = layout.primary_trailer_with_status::<F>()?;
     let secondary = layout.secondary_trailer_with_status::<F>()?;
-    erase_trailer_unless_blank(flash, primary, marker_buffer)?;
-    erase_trailer_unless_blank(flash, secondary, marker_buffer)?;
+    match update_state(flash, layout, marker_buffer)? {
+        UpdateState::Confirmed => clear_confirmed(flash, layout, marker_buffer, false)?,
+        UpdateState::Idle => {
+            erase_trailer_unless_blank(
+                flash,
+                layout.primary_trailer_with_status::<F>()?,
+                marker_buffer,
+            )?;
+            erase_trailer_unless_blank(flash, secondary, marker_buffer)?;
+        }
+        _ => return Err(Error::InvalidStatus),
+    }
     mark_swap_type(flash, secondary, swap_type, marker_buffer)?;
     mark_pending(flash, secondary, marker_buffer)
 }
@@ -563,9 +582,15 @@ pub(crate) fn prepare_with_entry<
     let forward_in_progress = forward_swap_in_progress(classes.primary_status, secondary_markers);
     let reverse_in_progress = classes.reverse_swap_in_progress();
 
-    let should_cleanup_corrupt_state = classes.cleanup_allowed();
+    let resuming_cleanup = classes.cleanup_pending();
+    let clear_commit = resuming_cleanup
+        || (primary_markers.is_some_and(|m| m.pending && m.confirmed)
+            && classes.secondary_trailer == TrailerClass::Erased
+            && classes.secondary_status == StatusClass::Empty);
 
-    let action = if should_cleanup_corrupt_state {
+    let action = if clear_commit {
+        BootAction::BootPrimary
+    } else if classes.cleanup_allowed() {
         cleanup_corrupt_state(
             flash,
             layout,
@@ -575,11 +600,8 @@ pub(crate) fn prepare_with_entry<
             verifier,
             entry,
         )?;
-        // If primary was an unconfirmed test image and only secondary was corrupt,
-        // still revert instead of granting an extra unconfirmed boot.
-        if !classes.primary_needs_erase()
-            && primary_markers.is_some_and(|m| m.pending && !m.confirmed)
-        {
+        // A damaged progress log does not cancel a finalized trial.
+        if primary_markers.is_some_and(|m| m.pending && !m.confirmed) {
             BootAction::Revert
         } else {
             BootAction::BootPrimary
@@ -637,21 +659,6 @@ pub(crate) fn prepare_with_entry<
         }
     }
 
-    // Clear a confirmed primary trailer at reset so the running app's next
-    // upgrade request does not need to erase primary flash.
-    if action == BootAction::BootPrimary
-        && !should_cleanup_corrupt_state
-        && !classes.secondary_status.is_in_progress()
-        && primary_markers.is_some_and(|markers| markers.pending && markers.confirmed)
-        && secondary_markers.is_some_and(|markers| !trailer_has_swap_state(markers))
-    {
-        erase_trailer(
-            flash,
-            layout.primary_trailer_with_status::<F>()?,
-            sector_buffer,
-        )?;
-    }
-
     let swap_outcome = match action {
         BootAction::BootPrimary | BootAction::RevertRefused => None,
         BootAction::SwapTest => Some(swap_and_finalize(
@@ -687,6 +694,9 @@ pub(crate) fn prepare_with_entry<
     let (target, accepted) = entry.check(flash, &image, sector_buffer)?;
     if !accepted {
         return Err(Error::PolicyRejected);
+    }
+    if clear_commit {
+        clear_confirmed(flash, layout, sector_buffer, resuming_cleanup)?;
     }
     Ok(Prepared {
         action,
@@ -834,8 +844,11 @@ pub fn read_boot_action<F: NorFlash>(
     secondary: TrailerLayout,
     marker_buffer: &mut [u8],
 ) -> Result<BootAction, Error<F::Error>> {
-    let primary = read_trailer_markers(flash, primary, marker_buffer)?;
     let secondary = read_trailer_markers(flash, secondary, marker_buffer)?;
+    if cleanup_marker(secondary) {
+        return Ok(BootAction::BootPrimary);
+    }
+    let primary = read_trailer_markers(flash, primary, marker_buffer)?;
     decide_boot_action(BootDecisionInput { primary, secondary }).map_err(map_infallible)
 }
 
@@ -954,16 +967,30 @@ fn cleanup_corrupt_state<F: NorFlash, H: ImageHasher, V: ImageVerifier, E: Entry
     if !accepted {
         return Err(Error::PolicyRejected);
     }
-    if classes.primary_needs_erase() {
-        erase_trailer(flash, layout.primary_trailer_with_status::<F>()?, scratch)?;
-    }
+    // Retire a stale request before losing the evidence of an interrupted swap.
     if classes.secondary_needs_erase() {
         erase_trailer(flash, layout.secondary_trailer_with_status::<F>()?, scratch)?;
+    }
+    // Preserve finalized trials until revert completes and confirmed images
+    // until the secondary cleanup marker is durable.
+    if classes.primary_needs_erase()
+        && !classes.primary_trailer.markers().is_some_and(|m| m.pending)
+    {
+        erase_trailer(flash, layout.primary_trailer_with_status::<F>()?, scratch)?;
     }
     Ok(())
 }
 
+fn cleanup_marker(m: TrailerMarkers) -> bool {
+    m.confirmed && !trailer_has_swap_state(m)
+}
+
 impl BootClasses {
+    fn cleanup_pending(self) -> bool {
+        self.secondary_status == StatusClass::Empty
+            && self.secondary_trailer.markers().is_some_and(cleanup_marker)
+    }
+
     pub(crate) fn reverse_swap_in_progress(self) -> bool {
         !self.secondary_trailer.is_corrupt()
             && matches!(
@@ -998,6 +1025,8 @@ impl BootClasses {
 
     pub(crate) fn secondary_needs_erase(self) -> bool {
         self.secondary_trailer.is_corrupt()
+            || (self.primary_status.is_corrupt()
+                && has_forward_request(self.secondary_trailer.markers()))
             || self.secondary_status.is_corrupt()
             || (!self.reverse_swap_in_progress() && self.secondary_status != StatusClass::Empty)
             || matches!(
@@ -1037,7 +1066,8 @@ pub(crate) fn update_state_from_classes(classes: BootClasses) -> UpdateState {
     if classes.reverse_swap_in_progress() {
         return UpdateState::RevertInProgress;
     }
-    if classes.corrupt_state_needs_cleanup() {
+    // Application staging must not erase the cleanup marker before reset.
+    if classes.cleanup_pending() || classes.corrupt_state_needs_cleanup() {
         return UpdateState::CorruptState;
     }
 

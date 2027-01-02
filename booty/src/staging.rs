@@ -48,7 +48,11 @@ pub(crate) fn write_chunk<F: NorFlash>(
     Ok(())
 }
 
-/// Secondary-slot image receiver that borrows flash only per call.
+/// Secondary-slot receiver for applications sharing flash between chunks.
+///
+/// Use the same flash on every call. Reserve both slots and their trailers
+/// for this transfer until finish or drop. Prefer [`StagedUpdate`] for an
+/// exclusive borrow.
 #[derive(Debug)]
 pub struct UpdateReceiver {
     layout: OffsetSwapLayout,
