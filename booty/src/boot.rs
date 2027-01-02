@@ -342,7 +342,7 @@ pub(crate) fn decide_boot_action(
 
 // The secondary confirmation word alone commits cleanup across a torn
 // primary erase. Never reuse a possibly torn ECC word, even if it reads blank.
-fn clear_confirmed<F: NorFlash>(
+fn clear_committed<F: NorFlash>(
     flash: &mut F,
     layout: OffsetSwapLayout,
     scratch: &mut [u8],
@@ -371,7 +371,7 @@ pub fn request_upgrade<F: NorFlash>(
     }
     let secondary = layout.secondary_trailer_with_status::<F>()?;
     match update_state(flash, layout, marker_buffer)? {
-        UpdateState::Confirmed => clear_confirmed(flash, layout, marker_buffer, false)?,
+        UpdateState::Confirmed => clear_committed(flash, layout, marker_buffer, false)?,
         UpdateState::Idle => {
             erase_trailer_unless_blank(
                 flash,
@@ -696,7 +696,7 @@ pub(crate) fn prepare_with_entry<
         return Err(Error::PolicyRejected);
     }
     if clear_commit {
-        clear_confirmed(flash, layout, sector_buffer, resuming_cleanup)?;
+        clear_committed(flash, layout, sector_buffer, resuming_cleanup)?;
     }
     Ok(Prepared {
         action,
@@ -987,8 +987,15 @@ fn cleanup_marker(m: TrailerMarkers) -> bool {
 
 impl BootClasses {
     fn cleanup_pending(self) -> bool {
-        self.secondary_status == StatusClass::Empty
-            && self.secondary_trailer.markers().is_some_and(cleanup_marker)
+        match self.secondary_status {
+            StatusClass::Empty => self.secondary_trailer.markers().is_some_and(cleanup_marker),
+            // A completed reverse log survives until the primary trailer is
+            // erased. Its torn forward log cannot describe a new transaction.
+            StatusClass::Complete => {
+                self.secondary_trailer == TrailerClass::Erased && !self.reverse_swap_in_progress()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn reverse_swap_in_progress(self) -> bool {

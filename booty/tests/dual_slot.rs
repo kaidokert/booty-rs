@@ -818,3 +818,29 @@ fn retire_stale_request_before_erasing_corrupt_progress() {
         assert_next_update(&mut flash);
     }
 }
+
+#[test]
+fn completed_revert_survives_torn_primary_trailer_erase() {
+    let mut flash = pending_crc(SwapType::Test);
+    boot_crc(&mut flash).unwrap();
+    let mut baseline = pending_crc(SwapType::Test);
+    boot_crc(&mut baseline).unwrap();
+    boot_crc(&mut baseline).unwrap();
+    // Stop at primary erase after the last reverse status write.
+    flash.fail_on_mutation = Some(baseline.mutations - 2);
+    assert_eq!(
+        boot_crc(&mut flash),
+        Err(Error::Flash(FlashError::PowerLoss))
+    );
+    flash.fail_on_mutation = None;
+    let primary = layout().primary_trailer_with_status::<SimFlash>().unwrap();
+    let base = primary.base::<SimFlash>().unwrap() as usize;
+    let magic = primary.magic_offset::<SimFlash>().unwrap() as usize;
+    // Copy-done survives alongside partial forward progress, without pending magic.
+    let end = base + SECTOR_COUNT * 2 * WRITE;
+    flash.bytes[end - 2 * WRITE..end].fill(0xff);
+    flash.bytes[magic..PRIMARY_SIZE].fill(0xff);
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 1)));
+    assert_eq!(boot_crc(&mut flash), Ok((BootAction::BootPrimary, 1)));
+    assert_next_update(&mut flash);
+}
