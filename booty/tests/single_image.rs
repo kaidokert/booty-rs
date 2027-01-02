@@ -1,9 +1,12 @@
+mod common;
+
 use booty::Error;
 use booty::bootloader::image_format::{IMAGE_MAGIC, TLV_HASH_TYPE, TLV_INFO_MAGIC};
 use booty::bootloader::{
-    AuthenticationError, Crc32Hasher, ImageHasher, ImageVerifier, IntegrityOnly, SignatureHasher,
-    TLV_SIGNATURE_TYPE, prepare_authenticated_single_image_boot, prepare_single_image_boot,
+    Crc32Hasher, ImageHasher, IntegrityOnly, TLV_SIGNATURE_TYPE,
+    prepare_authenticated_single_image_boot, prepare_single_image_boot,
 };
+use common::{TestSha256, TestVerifier, mock_signature};
 use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 use sha2::{Digest, Sha256};
 
@@ -125,50 +128,6 @@ fn prepare(flash: &mut ReadOnlyFlash, area_size: usize) -> Result<u32, Error<Fla
     prepare_with_policy(flash, area_size, |_, _| true)
 }
 
-#[derive(Default)]
-struct TestSha256(Sha256);
-
-impl ImageHasher for TestSha256 {
-    const HASH_SIZE: usize = 32;
-
-    fn reset(&mut self) {
-        self.0 = Sha256::new();
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&mut self, output: &mut [u8]) -> Result<(), Error<core::convert::Infallible>> {
-        let digest = output
-            .get_mut(..Self::HASH_SIZE)
-            .ok_or(Error::BufferTooSmall)?;
-        digest.copy_from_slice(&core::mem::take(&mut self.0).finalize());
-        Ok(())
-    }
-}
-
-impl SignatureHasher for TestSha256 {}
-
-const TEST_SCHEME: u16 = 1;
-
-struct TestVerifier {
-    reject: bool,
-}
-
-impl ImageVerifier for TestVerifier {
-    const SCHEME: Option<u16> = Some(TEST_SCHEME);
-    const MAX_SIGNATURE_SIZE: usize = 32;
-
-    fn verify(&mut self, digest: &[u8], signature: &[u8]) -> Result<(), AuthenticationError> {
-        if !self.reject && digest == signature {
-            Ok(())
-        } else {
-            Err(AuthenticationError::Rejected)
-        }
-    }
-}
-
 fn signed_image() -> ReadOnlyFlash {
     let mut flash = image_body(0x2000_1000, RESET, PAYLOAD_SIZE as u32);
     let image = &mut flash.bytes[IMAGE_OFFSET..IMAGE_OFFSET + IMAGE_AREA_SIZE];
@@ -177,7 +136,6 @@ fn signed_image() -> ReadOnlyFlash {
     image[TLV_OFFSET + 2..TLV_OFFSET + 4].copy_from_slice(&tlv_len.to_le_bytes());
     image[TLV_OFFSET + 4..HASH_OFFSET].copy_from_slice(&[TLV_HASH_TYPE, 0, 32, 0]);
     image[HASH_OFFSET..SIGNATURE_OFFSET].copy_from_slice(&digest);
-    // TestVerifier expects a copy of the digest as its mock signature.
     image[SIGNATURE_OFFSET..SIGNATURE_OFFSET + 6].copy_from_slice(&[
         TLV_SIGNATURE_TYPE,
         0,
@@ -186,7 +144,7 @@ fn signed_image() -> ReadOnlyFlash {
         1,
         0,
     ]);
-    image[SIGNATURE_OFFSET + 6..].copy_from_slice(&digest);
+    image[SIGNATURE_OFFSET + 6..].copy_from_slice(&mock_signature(digest.into()));
     flash
 }
 

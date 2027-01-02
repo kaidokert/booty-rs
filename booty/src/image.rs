@@ -154,10 +154,12 @@ pub(crate) struct TlvEntry {
 /// Collision-resistant image hash suitable for signature verification.
 /// Use the algorithm required by the signature scheme.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use booty::bootloader::{Crc32Hasher, SignatureHasher};
 /// fn require_digest<H: SignatureHasher>() {}
-/// require_digest::<Crc32Hasher>();
+/// fn main() {
+///     require_digest::<Crc32Hasher>();
+/// }
 /// ```
 pub trait SignatureHasher: ImageHasher {}
 
@@ -924,7 +926,11 @@ mod tests {
             if let Some(error) = self.outcome {
                 return Err(error);
             }
-            if signature == digest {
+            if signature
+                .iter()
+                .copied()
+                .eq(digest.iter().map(|b| b ^ 0xa5))
+            {
                 Ok(())
             } else {
                 Err(AuthenticationError::Rejected)
@@ -936,7 +942,7 @@ mod tests {
         let mut tlv = valid_hash_tlv().to_vec();
         let digest = tlv[8..12].to_vec();
         tlv.extend_from_slice(&[TLV_SIGNATURE_TYPE, 0, 6, 0, 1, 0]);
-        tlv.extend_from_slice(&digest);
+        tlv.extend(digest.iter().map(|b| b ^ 0xa5));
         let len = tlv.len() as u16;
         tlv[2..4].copy_from_slice(&len.to_le_bytes());
         tlv

@@ -59,7 +59,8 @@ pub struct SlotWriter<'a, F: NorFlash> {
 }
 
 impl<'a, F: NorFlash> SlotWriter<'a, F> {
-    /// Erase the erase-aligned pages covering `length` bytes inside `[offset, offset + size)` without rollback.
+    /// Authorize the transfer before calling `begin`. It erases the pages
+    /// covering `length` bytes at `offset` before verification, without rollback.
     ///
     /// Requires byte reads, erased bytes of `0xFF`, and erase pages divisible by `WRITE_SIZE <= MAX_COMMIT_UNIT`.
     pub fn begin(
@@ -200,14 +201,13 @@ impl<'a, F: NorFlash> SlotWriter<'a, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authentication::{AuthenticationError, TLV_SIGNATURE_TYPE};
-    use crate::boot::{prepare_authenticated_single_image_boot, prepare_single_image_boot};
+    use crate::boot::prepare_single_image_boot;
     use crate::image::{IMAGE_MAGIC, TLV_HASH_TYPE, TLV_INFO_MAGIC};
     use crate::integrity::Crc32Hasher;
     use crate::test_support::{FlashError, MemFlash, SECTOR, WRITE};
     use embedded_storage::nor_flash::{ErrorType, ReadNorFlash};
 
-    fn signed_crc_image(payload_len: usize, with_sig: bool) -> Vec<u8> {
+    fn crc_image(payload_len: usize) -> Vec<u8> {
         let mut bytes = vec![0u8; IMAGE_HEADER_SIZE + payload_len];
         bytes[0..4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());
         bytes[8..10].copy_from_slice(&(IMAGE_HEADER_SIZE as u16).to_le_bytes());
@@ -220,55 +220,18 @@ mod tests {
         hasher.update(&bytes);
         let mut hash = [0u8; 4];
         hasher.finish(&mut hash).unwrap();
-        let tlv_len: u16 = if with_sig { 22 } else { 12 };
         bytes.extend_from_slice(&TLV_INFO_MAGIC.to_le_bytes());
-        bytes.extend_from_slice(&tlv_len.to_le_bytes());
+        bytes.extend_from_slice(&12_u16.to_le_bytes());
         bytes.extend_from_slice(&[TLV_HASH_TYPE, 0, 4, 0]);
         bytes.extend_from_slice(&hash);
-        if with_sig {
-            bytes.extend_from_slice(&[TLV_SIGNATURE_TYPE, 0, 6, 0, 1, 0]);
-            bytes.extend_from_slice(&hash);
-        }
         bytes
-    }
-
-    #[derive(Default)]
-    struct TestSigHasher(Crc32Hasher);
-
-    impl ImageHasher for TestSigHasher {
-        const HASH_SIZE: usize = 4;
-        fn reset(&mut self) {
-            self.0.reset();
-        }
-        fn update(&mut self, bytes: &[u8]) {
-            self.0.update(bytes);
-        }
-        fn finish(&mut self, output: &mut [u8]) -> Result<(), Error<core::convert::Infallible>> {
-            self.0.finish(output)
-        }
-    }
-
-    impl SignatureHasher for TestSigHasher {}
-
-    struct TestVerifier;
-
-    impl ImageVerifier for TestVerifier {
-        const SCHEME: Option<u16> = Some(1);
-        const MAX_SIGNATURE_SIZE: usize = 4;
-        fn verify(&mut self, digest: &[u8], signature: &[u8]) -> Result<(), AuthenticationError> {
-            if digest == signature {
-                Ok(())
-            } else {
-                Err(AuthenticationError::Rejected)
-            }
-        }
     }
 
     #[test]
     fn first_unit_is_withheld_until_finish_commits_it() {
         let mut flash = MemFlash::<{ 8 * SECTOR }>::new();
         flash.bytes.fill(0);
-        let image = signed_crc_image(15, false);
+        let image = crc_image(15);
         {
             let mut writer =
                 SlotWriter::begin(&mut flash, SECTOR as u32, 6 * SECTOR, image.len()).unwrap();
@@ -307,48 +270,6 @@ mod tests {
             image.len(),
             &mut scratch,
             &mut Crc32Hasher::default(),
-            |_, _| true,
-        )
-        .unwrap();
-        assert_eq!(prepared.target().reset_vector, 0x0800_0101);
-    }
-
-    #[test]
-    fn finish_authenticated_commits_valid_and_rejects_integrity_only() {
-        let mut flash = MemFlash::<{ 8 * SECTOR }>::new();
-        let image = signed_crc_image(16, true);
-        let mut scratch = [0; 64];
-
-        let mut writer = SlotWriter::begin(&mut flash, 0, 8 * SECTOR, image.len()).unwrap();
-        writer.write(&image, &mut scratch).unwrap();
-        assert_eq!(
-            writer.finish_authenticated(
-                &mut scratch,
-                &mut TestSigHasher::default(),
-                &mut IntegrityOnly,
-                |_, _| true,
-            ),
-            Err(Error::InvalidSignature)
-        );
-        assert_eq!(flash.bytes[..WRITE], [ERASED; WRITE]);
-
-        let mut writer = SlotWriter::begin(&mut flash, 0, 8 * SECTOR, image.len()).unwrap();
-        writer.write(&image, &mut scratch).unwrap();
-        writer
-            .finish_authenticated(
-                &mut scratch,
-                &mut TestSigHasher::default(),
-                &mut TestVerifier,
-                |_, _| true,
-            )
-            .unwrap();
-        let prepared = prepare_authenticated_single_image_boot(
-            &mut flash,
-            0,
-            image.len(),
-            &mut scratch,
-            &mut TestSigHasher::default(),
-            &mut TestVerifier,
             |_, _| true,
         )
         .unwrap();
@@ -441,7 +362,7 @@ mod tests {
             }
         }
 
-        let image = signed_crc_image(16, false);
+        let image = crc_image(16);
         let mut corrupt = CorruptReadbackFlash {
             inner: MemFlash::<128>::new(),
         };
@@ -454,7 +375,7 @@ mod tests {
         );
 
         // Verification failure during finish must leave the commit unit erased.
-        let mut bad_image = signed_crc_image(16, false);
+        let mut bad_image = crc_image(16);
         bad_image[IMAGE_HEADER_SIZE + 8] ^= 1;
         let mut flash = MemFlash::<128>::new();
         let mut writer = SlotWriter::begin(&mut flash, 0, 128, bad_image.len()).unwrap();

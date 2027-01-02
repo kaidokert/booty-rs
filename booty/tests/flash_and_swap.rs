@@ -1,3 +1,6 @@
+mod common;
+
+use common::{TestSha256, TestVerifier, mock_signature};
 use core::cell::Cell;
 
 use booty::Error;
@@ -8,9 +11,9 @@ use booty::bootloader::low_level::{
     SectorStatus, mark_swap_type, read_sector_status, swap_using_offset,
 };
 use booty::bootloader::{
-    AuthenticationError, Crc32Hasher, ImageHasher, ImageVerifier, OffsetSwapLayout,
-    SignatureHasher, Slot, SlotWriter, SwapOutcome, SwapType, TLV_SIGNATURE_TYPE, WatchdogHasher,
-    prepare_authenticated_single_image_boot, prepare_single_image_boot,
+    Crc32Hasher, IntegrityOnly, OffsetSwapLayout, Slot, SlotWriter, SwapOutcome, SwapType,
+    TLV_SIGNATURE_TYPE, WatchdogHasher, prepare_authenticated_single_image_boot,
+    prepare_single_image_boot,
 };
 use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash, check_erase, check_read,
@@ -112,46 +115,6 @@ impl NorFlash for SimFlash {
     }
 }
 
-#[derive(Default)]
-struct TestSha256(Sha256);
-
-impl ImageHasher for TestSha256 {
-    const HASH_SIZE: usize = 32;
-
-    fn reset(&mut self) {
-        self.0 = Sha256::new();
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&mut self, output: &mut [u8]) -> Result<(), Error<core::convert::Infallible>> {
-        let digest = output
-            .get_mut(..Self::HASH_SIZE)
-            .ok_or(Error::BufferTooSmall)?;
-        digest.copy_from_slice(&core::mem::take(&mut self.0).finalize());
-        Ok(())
-    }
-}
-
-impl SignatureHasher for TestSha256 {}
-
-struct TestVerifier;
-
-impl ImageVerifier for TestVerifier {
-    const SCHEME: Option<u16> = Some(1);
-    const MAX_SIGNATURE_SIZE: usize = 32;
-
-    fn verify(&mut self, digest: &[u8], signature: &[u8]) -> Result<(), AuthenticationError> {
-        if digest == signature {
-            Ok(())
-        } else {
-            Err(AuthenticationError::Rejected)
-        }
-    }
-}
-
 fn signed_sha256_image(reset: u32) -> Vec<u8> {
     let payload_len = 16usize;
     let mut image = vec![0u8; IMAGE_HEADER_SIZE + payload_len];
@@ -167,8 +130,38 @@ fn signed_sha256_image(reset: u32) -> Vec<u8> {
     image.extend_from_slice(&[TLV_HASH_TYPE, 0, 32, 0]);
     image.extend_from_slice(&digest);
     image.extend_from_slice(&[TLV_SIGNATURE_TYPE, 0, 34, 0, 1, 0]);
-    image.extend_from_slice(&digest);
+    image.extend_from_slice(&mock_signature(digest.into()));
     image
+}
+
+#[test]
+fn signed_writer_rejects_integrity_only_and_tampered_signatures_before_commit() {
+    let mut image = signed_sha256_image(0x0800_0201);
+    let mut flash = SimFlash::new();
+    let mut scratch = [0; 64];
+    let mut hasher = TestSha256::default();
+
+    let mut writer = SlotWriter::begin(&mut flash, 0, PRIMARY_SIZE, image.len()).unwrap();
+    writer.write(&image, &mut scratch).unwrap();
+    assert_eq!(
+        writer.finish_authenticated(&mut scratch, &mut hasher, &mut IntegrityOnly, |_, _| true),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(flash.bytes[..WRITE], [0xff; WRITE]);
+
+    *image.last_mut().unwrap() ^= 1;
+    let mut writer = SlotWriter::begin(&mut flash, 0, PRIMARY_SIZE, image.len()).unwrap();
+    writer.write(&image, &mut scratch).unwrap();
+    assert_eq!(
+        writer.finish_authenticated(
+            &mut scratch,
+            &mut hasher,
+            &mut TestVerifier::default(),
+            |_, _| true
+        ),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(flash.bytes[..WRITE], [0xff; WRITE]);
 }
 
 #[test]
@@ -203,7 +196,12 @@ fn slot_writer_authenticates_with_watchdog_and_blocks_partial_boot() {
     }
     let mut hasher = WatchdogHasher::new(TestSha256::default(), || feeds.set(feeds.get() + 1));
     writer
-        .finish_authenticated(&mut scratch, &mut hasher, &mut TestVerifier, |_, _| true)
+        .finish_authenticated(
+            &mut scratch,
+            &mut hasher,
+            &mut TestVerifier::default(),
+            |_, _| true,
+        )
         .unwrap();
     assert!(feeds.get() >= 3);
 
@@ -213,7 +211,7 @@ fn slot_writer_authenticates_with_watchdog_and_blocks_partial_boot() {
         PRIMARY_SIZE,
         &mut scratch,
         &mut hasher,
-        &mut TestVerifier,
+        &mut TestVerifier::default(),
         |_, _| true,
     )
     .unwrap();

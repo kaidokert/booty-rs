@@ -70,10 +70,12 @@ pub(crate) const SWAP_TYPE_TEST: u8 = 0x01;
 pub(crate) const SWAP_TYPE_PERMANENT: u8 = 0x02;
 pub(crate) const SWAP_TYPE_REVERT: u8 = 0x03;
 
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use booty::bootloader::{Crc32Hasher, SignatureHasher, WatchdogHasher};
 /// fn require_digest<H: SignatureHasher>() {}
-/// require_digest::<WatchdogHasher<Crc32Hasher, fn()>>();
+/// fn main() {
+///     require_digest::<WatchdogHasher<Crc32Hasher, fn()>>();
+/// }
 /// ```
 #[doc(hidden)]
 pub mod __compile_fail_doctests {}

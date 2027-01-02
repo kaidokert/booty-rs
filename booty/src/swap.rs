@@ -269,7 +269,8 @@ impl StatusStep {
 
 /// Execute or resume the offset-swap sector exchange.
 ///
-/// Pre-validates monotonic per-sector status before mutating flash; `sector_buffer` must be at least `WRITE_SIZE` bytes and is overwritten.
+/// Start a new swap with erased primary status words. Preserve them when resuming.
+/// Checks progress order before mutation. Overwrites `sector_buffer` (at least `WRITE_SIZE` bytes).
 pub fn swap_using_offset<F: NorFlash>(
     flash: &mut F,
     layout: OffsetSwapLayout,
