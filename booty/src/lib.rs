@@ -4,7 +4,8 @@
 //! Bootloader for embedded devices.
 //! Validates MCU firmware images over byte-addressable
 //! [`embedded_storage::nor_flash::ReadNorFlash`].
-//! Use [`bootloader::prepare_authenticated_single_image_boot`] or [`bootloader::prepare_single_image_boot`].
+//! Use [`bootloader::prepare_authenticated_single_image_boot`] for signed images.
+//! [`bootloader::prepare_single_image_boot`] checks integrity only.
 
 mod addr;
 mod authentication;
@@ -28,6 +29,7 @@ pub mod bootloader {
     };
     pub use crate::image::{
         BootTarget, IMAGE_HEADER_SIZE, ImageHasher, ImageHeader, ImageInfo, ImageVersion,
+        SignatureHasher,
     };
     pub use crate::integrity::Crc32Hasher;
 

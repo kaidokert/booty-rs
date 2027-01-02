@@ -7,8 +7,10 @@ pub enum Error<E> {
     BufferTooSmall,
     /// Image area offset, size, or flash read granularity is invalid.
     InvalidLayout,
-    /// Image header, size, vector table, or TLV structure is malformed, or caller policy rejected it.
+    /// Image header, size, vector table, or TLV structure is malformed.
     InvalidImage,
+    /// Board policy rejected the image or its vectors.
+    PolicyRejected,
     /// Image hash TLV is missing, duplicated, wrong size, or does not match.
     InvalidHash,
     /// Signature TLV is missing when required, duplicated, malformed, or rejected.
@@ -23,6 +25,7 @@ pub(crate) fn map_infallible<E>(error: Error<core::convert::Infallible>) -> Erro
         Error::BufferTooSmall => Error::BufferTooSmall,
         Error::InvalidLayout => Error::InvalidLayout,
         Error::InvalidImage => Error::InvalidImage,
+        Error::PolicyRejected => Error::PolicyRejected,
         Error::InvalidHash => Error::InvalidHash,
         Error::InvalidSignature => Error::InvalidSignature,
         Error::CryptoBackendFailure => Error::CryptoBackendFailure,
@@ -39,6 +42,7 @@ mod tests {
             (Error::BufferTooSmall, Error::<u8>::BufferTooSmall),
             (Error::InvalidLayout, Error::InvalidLayout),
             (Error::InvalidImage, Error::InvalidImage),
+            (Error::PolicyRejected, Error::PolicyRejected),
             (Error::InvalidHash, Error::InvalidHash),
             (Error::InvalidSignature, Error::InvalidSignature),
             (Error::CryptoBackendFailure, Error::CryptoBackendFailure),

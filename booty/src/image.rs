@@ -151,9 +151,19 @@ pub(crate) struct TlvEntry {
     pub(crate) value_offset: u32,
 }
 
-/// Hash implementation for image hash TLVs (integrity only; use [`ImageVerifier`] for authentication).
+/// Collision-resistant image hash suitable for signature verification.
+/// Use the algorithm required by the signature scheme.
+///
+/// ```compile_fail
+/// use booty::bootloader::{Crc32Hasher, SignatureHasher};
+/// fn require_digest<H: SignatureHasher>() {}
+/// require_digest::<Crc32Hasher>();
+/// ```
+pub trait SignatureHasher: ImageHasher {}
+
+/// Hash implementation for image hash TLVs.
 pub trait ImageHasher {
-    /// Digest length in bytes (at most 64).
+    /// Digest length in bytes (1 to 64).
     const HASH_SIZE: usize;
 
     /// Reset digest state before hashing a new image.
@@ -293,6 +303,9 @@ pub(crate) fn validate_authenticated_image_in_area<
     hasher: &mut H,
     verifier: &mut V,
 ) -> Result<ImageInfo, Error<F::Error>> {
+    if H::HASH_SIZE == 0 {
+        return Err(Error::InvalidHash);
+    }
     let mut image = ImageInfo {
         offset: 0,
         header: ImageHeader::empty(),
@@ -1057,6 +1070,25 @@ mod tests {
             target.fill(0x5a);
             Ok(())
         }
+    }
+
+    #[test]
+    fn rejects_empty_digest_even_with_matching_tlv() {
+        let mut flash = MemFlash::<256>::new();
+        let mut tlv = valid_hash_tlv();
+        tlv[2..4].copy_from_slice(&8_u16.to_le_bytes());
+        tlv[6..8].fill(0);
+        write_image_with_tlv(&mut flash, &tlv[..8]);
+        assert_eq!(
+            validate_image_hash_in_area(
+                &mut flash,
+                0,
+                256,
+                &mut [0; 64],
+                &mut FixedSizeHasher::<0>
+            ),
+            Err(Error::InvalidHash)
+        );
     }
 
     #[test]

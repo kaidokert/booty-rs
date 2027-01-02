@@ -1,15 +1,19 @@
 use booty::Error;
 use booty::bootloader::image_format::{IMAGE_MAGIC, TLV_HASH_TYPE, TLV_INFO_MAGIC};
 use booty::bootloader::{
-    AuthenticationError, Crc32Hasher, ImageHasher, ImageVerifier, TLV_SIGNATURE_TYPE,
-    prepare_authenticated_single_image_boot, prepare_single_image_boot,
+    AuthenticationError, Crc32Hasher, ImageHasher, ImageVerifier, IntegrityOnly, SignatureHasher,
+    TLV_SIGNATURE_TYPE, prepare_authenticated_single_image_boot, prepare_single_image_boot,
 };
 use embedded_storage::nor_flash::{ErrorType, NorFlashError, NorFlashErrorKind, ReadNorFlash};
+use sha2::{Digest, Sha256};
 
 const IMAGE_OFFSET: usize = 16;
 const HEADER_SIZE: usize = 32;
 const PAYLOAD_SIZE: usize = 16;
-const IMAGE_AREA_SIZE: usize = HEADER_SIZE + PAYLOAD_SIZE + 22;
+const TLV_OFFSET: usize = HEADER_SIZE + PAYLOAD_SIZE;
+const HASH_OFFSET: usize = TLV_OFFSET + 8;
+const SIGNATURE_OFFSET: usize = HASH_OFFSET + 32;
+const IMAGE_AREA_SIZE: usize = SIGNATURE_OFFSET + 6 + 32;
 const VECTOR: u32 = 0x0800_0030;
 const RESET: u32 = VECTOR | 1;
 
@@ -24,7 +28,7 @@ impl NorFlashError for FlashError {
 
 // Read-only flash without `NorFlash` verifies single-image boot needs no write capability.
 struct ReadOnlyFlash {
-    bytes: [u8; 128],
+    bytes: [u8; IMAGE_OFFSET + IMAGE_AREA_SIZE + 8],
 }
 
 impl ErrorType for ReadOnlyFlash {
@@ -68,8 +72,10 @@ impl ReadNorFlash for WideReadFlash {
     }
 }
 
-fn packaged_image(stack: u32, reset: u32, payload_size: u32) -> ReadOnlyFlash {
-    let mut flash = ReadOnlyFlash { bytes: [0xff; 128] };
+fn image_body(stack: u32, reset: u32, payload_size: u32) -> ReadOnlyFlash {
+    let mut flash = ReadOnlyFlash {
+        bytes: [0xff; IMAGE_OFFSET + IMAGE_AREA_SIZE + 8],
+    };
     let image = &mut flash.bytes[IMAGE_OFFSET..IMAGE_OFFSET + IMAGE_AREA_SIZE];
     image[..HEADER_SIZE].fill(0);
     image[0..4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());
@@ -77,14 +83,20 @@ fn packaged_image(stack: u32, reset: u32, payload_size: u32) -> ReadOnlyFlash {
     image[12..16].copy_from_slice(&payload_size.to_le_bytes());
     image[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&stack.to_le_bytes());
     image[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&reset.to_le_bytes());
+    image[TLV_OFFSET..TLV_OFFSET + 2].copy_from_slice(&TLV_INFO_MAGIC.to_le_bytes());
+    flash
+}
+
+fn packaged_image(stack: u32, reset: u32, payload_size: u32) -> ReadOnlyFlash {
+    let mut flash = image_body(stack, reset, payload_size);
+    let image = &mut flash.bytes[IMAGE_OFFSET..IMAGE_OFFSET + IMAGE_AREA_SIZE];
     let mut hasher = Crc32Hasher::default();
-    hasher.update(&image[..HEADER_SIZE + PAYLOAD_SIZE]);
+    hasher.update(&image[..TLV_OFFSET]);
     let mut hash = [0; 4];
     hasher.finish(&mut hash).unwrap();
-    image[48..50].copy_from_slice(&TLV_INFO_MAGIC.to_le_bytes());
-    image[50..52].copy_from_slice(&12_u16.to_le_bytes());
-    image[52..56].copy_from_slice(&[TLV_HASH_TYPE, 0, 4, 0]);
-    image[56..60].copy_from_slice(&hash);
+    image[TLV_OFFSET + 2..TLV_OFFSET + 4].copy_from_slice(&12_u16.to_le_bytes());
+    image[TLV_OFFSET + 4..HASH_OFFSET].copy_from_slice(&[TLV_HASH_TYPE, 0, 4, 0]);
+    image[HASH_OFFSET..HASH_OFFSET + 4].copy_from_slice(&hash);
     flash
 }
 
@@ -103,12 +115,40 @@ fn prepare_with_policy(
         &mut hasher,
         policy,
     )
-    .map(|prepared| prepared.target.reset_vector)
+    .map(|prepared| {
+        assert_eq!(prepared.image().offset, IMAGE_OFFSET as u32);
+        prepared.target().reset_vector
+    })
 }
 
 fn prepare(flash: &mut ReadOnlyFlash, area_size: usize) -> Result<u32, Error<FlashError>> {
     prepare_with_policy(flash, area_size, |_, _| true)
 }
+
+#[derive(Default)]
+struct TestSha256(Sha256);
+
+impl ImageHasher for TestSha256 {
+    const HASH_SIZE: usize = 32;
+
+    fn reset(&mut self) {
+        self.0 = Sha256::new();
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&mut self, output: &mut [u8]) -> Result<(), Error<core::convert::Infallible>> {
+        let digest = output
+            .get_mut(..Self::HASH_SIZE)
+            .ok_or(Error::BufferTooSmall)?;
+        digest.copy_from_slice(&core::mem::take(&mut self.0).finalize());
+        Ok(())
+    }
+}
+
+impl SignatureHasher for TestSha256 {}
 
 const TEST_SCHEME: u16 = 1;
 
@@ -118,7 +158,7 @@ struct TestVerifier {
 
 impl ImageVerifier for TestVerifier {
     const SCHEME: Option<u16> = Some(TEST_SCHEME);
-    const MAX_SIGNATURE_SIZE: usize = 4;
+    const MAX_SIGNATURE_SIZE: usize = 32;
 
     fn verify(&mut self, digest: &[u8], signature: &[u8]) -> Result<(), AuthenticationError> {
         if !self.reject && digest == signature {
@@ -130,11 +170,23 @@ impl ImageVerifier for TestVerifier {
 }
 
 fn signed_image() -> ReadOnlyFlash {
-    let mut flash = packaged_image(0x2000_1000, RESET, PAYLOAD_SIZE as u32);
-    let image = &mut flash.bytes[IMAGE_OFFSET..];
-    image[50..52].copy_from_slice(&22_u16.to_le_bytes());
-    image[60..66].copy_from_slice(&[TLV_SIGNATURE_TYPE, 0, 6, 0, 1, 0]);
-    image.copy_within(56..60, 66);
+    let mut flash = image_body(0x2000_1000, RESET, PAYLOAD_SIZE as u32);
+    let image = &mut flash.bytes[IMAGE_OFFSET..IMAGE_OFFSET + IMAGE_AREA_SIZE];
+    let digest = Sha256::digest(&image[..TLV_OFFSET]);
+    let tlv_len = (IMAGE_AREA_SIZE - TLV_OFFSET) as u16;
+    image[TLV_OFFSET + 2..TLV_OFFSET + 4].copy_from_slice(&tlv_len.to_le_bytes());
+    image[TLV_OFFSET + 4..HASH_OFFSET].copy_from_slice(&[TLV_HASH_TYPE, 0, 32, 0]);
+    image[HASH_OFFSET..SIGNATURE_OFFSET].copy_from_slice(&digest);
+    // TestVerifier expects a copy of the digest as its mock signature.
+    image[SIGNATURE_OFFSET..SIGNATURE_OFFSET + 6].copy_from_slice(&[
+        TLV_SIGNATURE_TYPE,
+        0,
+        34,
+        0,
+        1,
+        0,
+    ]);
+    image[SIGNATURE_OFFSET + 6..].copy_from_slice(&digest);
     flash
 }
 
@@ -144,11 +196,11 @@ fn prepare_signed(flash: &mut ReadOnlyFlash, reject: bool) -> Result<u32, Error<
         IMAGE_OFFSET as u32,
         IMAGE_AREA_SIZE,
         &mut [0; 64],
-        &mut Crc32Hasher::default(),
+        &mut TestSha256::default(),
         &mut TestVerifier { reject },
         |_, _| true,
     )
-    .map(|prepared| prepared.target.reset_vector)
+    .map(|prepared| prepared.target().reset_vector)
 }
 
 #[test]
@@ -175,21 +227,40 @@ fn rejects_corrupted_payload() {
 #[test]
 fn authenticated_read_only_boot_fails_closed() {
     assert_eq!(prepare_signed(&mut signed_image(), false), Ok(RESET));
+    let mut unsigned = signed_image();
+    let info = IMAGE_OFFSET + TLV_OFFSET;
+    let hash_only_len = (SIGNATURE_OFFSET - TLV_OFFSET) as u16;
+    unsigned.bytes[info + 2..info + 4].copy_from_slice(&hash_only_len.to_le_bytes());
     assert_eq!(
-        prepare_signed(
-            &mut packaged_image(0x2000_1000, RESET, PAYLOAD_SIZE as u32),
-            false
+        prepare_signed(&mut unsigned, false),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(
+        prepare_authenticated_single_image_boot(
+            &mut unsigned,
+            IMAGE_OFFSET as u32,
+            IMAGE_AREA_SIZE,
+            &mut [0; 64],
+            &mut TestSha256::default(),
+            &mut IntegrityOnly,
+            |_, _| true,
         ),
         Err(Error::InvalidSignature)
     );
+    let mut altered_payload = signed_image();
+    altered_payload.bytes[IMAGE_OFFSET + HEADER_SIZE + 8] ^= 1;
+    assert_eq!(
+        prepare_signed(&mut altered_payload, false),
+        Err(Error::InvalidHash)
+    );
     let mut wrong_scheme = signed_image();
-    wrong_scheme.bytes[IMAGE_OFFSET + 64] = 2;
+    wrong_scheme.bytes[IMAGE_OFFSET + SIGNATURE_OFFSET + 4] = 2;
     assert_eq!(
         prepare_signed(&mut wrong_scheme, false),
         Err(Error::InvalidSignature)
     );
     let mut altered_signature = signed_image();
-    altered_signature.bytes[IMAGE_OFFSET + 66] ^= 1;
+    altered_signature.bytes[IMAGE_OFFSET + SIGNATURE_OFFSET + 6] ^= 1;
     assert_eq!(
         prepare_signed(&mut altered_signature, false),
         Err(Error::InvalidSignature)
@@ -225,7 +296,7 @@ fn board_policy_rejects_reset_outside_payload() {
             let reset = target.reset_vector & !1;
             reset >= VECTOR && reset < VECTOR + PAYLOAD_SIZE as u32
         }),
-        Err(Error::InvalidImage)
+        Err(Error::PolicyRejected)
     );
 }
 
@@ -250,13 +321,16 @@ fn rejects_non_byte_addressable_flash_before_reading() {
 #[test]
 fn rejects_out_of_bounds_area_and_payload() {
     let mut flash = packaged_image(0x2000_1000, RESET, PAYLOAD_SIZE as u32);
-    assert_eq!(prepare(&mut flash, 113), Err(Error::InvalidLayout));
+    assert_eq!(
+        prepare(&mut flash, IMAGE_AREA_SIZE + 1),
+        Err(Error::InvalidLayout)
+    );
     assert_eq!(
         prepare(&mut flash, HEADER_SIZE - 1),
         Err(Error::InvalidLayout)
     );
 
-    let mut oversized = packaged_image(0x2000_1000, RESET, 64);
+    let mut oversized = packaged_image(0x2000_1000, RESET, IMAGE_AREA_SIZE as u32);
     assert_eq!(
         prepare(&mut oversized, IMAGE_AREA_SIZE),
         Err(Error::InvalidImage)
