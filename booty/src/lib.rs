@@ -1,9 +1,8 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
-//! Embedded bootloader primitives for image validation, single-slot updates, and offset swap.
-//! Use [`bootloader::prepare_authenticated_single_image_boot`] for signed images;
-//! [`bootloader::prepare_single_image_boot`] checks integrity only.
+//! Embedded bootloader for image validation, single-slot updates, and rollback-capable offset swap.
+//! Use [`bootloader`] at reset and [`app`] from running firmware to stage or confirm updates.
 
 mod addr;
 mod authentication;
@@ -12,6 +11,7 @@ mod error;
 mod image;
 mod integrity;
 mod single_slot;
+mod staging;
 mod swap;
 mod trailer;
 mod watchdog;
@@ -21,13 +21,24 @@ pub(crate) mod test_support;
 
 pub use error::Error;
 
-/// Bootloader image validation, single-slot update, and offset-swap APIs.
+/// Running-application APIs for staging, requesting, inspecting, and confirming updates.
+pub mod app {
+    pub use crate::boot::{UpdateState, confirm_image, request_upgrade, update_state};
+    pub use crate::staging::{StagedUpdate, UpdateReceiver};
+    pub use crate::swap::OffsetSwapLayout;
+    pub use crate::trailer::{Slot, SwapType, marker_buffer_len};
+}
+
+/// Reset-time bootloader APIs for image validation, single-slot updates, and dual-slot offset swap.
 pub mod bootloader {
     pub use crate::authentication::{
         AuthenticationError, ImageVerifier, IntegrityOnly, TLV_SIGNATURE_TYPE,
     };
     pub use crate::boot::{
-        PreparedSingleImage, prepare_authenticated_single_image_boot, prepare_single_image_boot,
+        BootAction, BootSlot, PayloadProbe, PreparedBoot, PreparedPayloadBoot, PreparedSingleImage,
+        authenticate_payload_image, prepare_authenticated_boot, prepare_authenticated_payload_boot,
+        prepare_authenticated_single_image_boot, prepare_boot, prepare_boot_with_validator,
+        prepare_single_image_boot,
     };
     pub use crate::image::{
         BootTarget, IMAGE_HEADER_SIZE, ImageHasher, ImageHeader, ImageInfo, ImageVersion,
@@ -51,6 +62,7 @@ pub mod bootloader {
     #[doc(hidden)]
     /// Diagnostic trailer inspection helpers.
     pub mod inspect {
+        pub use crate::boot::read_boot_action;
         pub use crate::trailer::TrailerLayout;
     }
 
@@ -66,10 +78,20 @@ pub(crate) const ERASED: u8 = 0xFF;
 pub(crate) const ERASED_U32: u32 = 0xFFFF_FFFF;
 pub(crate) const OLD_SAVED: u8 = 0x01;
 pub(crate) const NEW_INSTALLED: u8 = 0x02;
+pub(crate) const COPY_DONE: u8 = 0x01;
+pub(crate) const CONFIRMED: u8 = 0x01;
 pub(crate) const SWAP_TYPE_TEST: u8 = 0x01;
 pub(crate) const SWAP_TYPE_PERMANENT: u8 = 0x02;
 pub(crate) const SWAP_TYPE_REVERT: u8 = 0x03;
 
+/// ```compile_fail,E0277
+/// use booty::bootloader::{Crc32Hasher, SignatureHasher};
+/// fn require_digest<H: SignatureHasher>() {}
+/// fn main() {
+///     require_digest::<Crc32Hasher>();
+/// }
+/// ```
+///
 /// ```compile_fail,E0277
 /// use booty::bootloader::{Crc32Hasher, SignatureHasher, WatchdogHasher};
 /// fn require_digest<H: SignatureHasher>() {}

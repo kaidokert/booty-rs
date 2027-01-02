@@ -152,15 +152,6 @@ pub(crate) struct TlvEntry {
 }
 
 /// Collision-resistant image hash suitable for signature verification.
-/// Use the algorithm required by the signature scheme.
-///
-/// ```compile_fail,E0277
-/// use booty::bootloader::{Crc32Hasher, SignatureHasher};
-/// fn require_digest<H: SignatureHasher>() {}
-/// fn main() {
-///     require_digest::<Crc32Hasher>();
-/// }
-/// ```
 pub trait SignatureHasher: ImageHasher {}
 
 /// Hash implementation for image hash TLVs.
@@ -321,6 +312,31 @@ pub(crate) fn validate_authenticated_image_in_area<
     compute_image_hash(flash, &image, scratch, hasher, computed)?;
     validate_hash_tlv::<F, H, V>(flash, &image, usable_size, scratch, computed, verifier)?;
     Ok(image)
+}
+
+pub(crate) fn read_payload_probe<F: ReadNorFlash>(
+    flash: &mut F,
+    image: &ImageInfo,
+    probe: crate::boot::PayloadProbe,
+    scratch: &mut [u8],
+) -> Result<(), Error<F::Error>> {
+    let payload = add_addr(image.offset, usize::from(image.header.header_size))?;
+    let start = payload
+        .checked_add(probe.offset)
+        .ok_or(Error::InvalidImage)?;
+    let end = crate::addr::checked_addr(start, probe.len).ok_or(Error::InvalidImage)?;
+    let payload_end = add_addr(
+        payload,
+        usize::try_from(image.header.image_size).map_err(|_| Error::InvalidImage)?,
+    )?;
+    if end > payload_end {
+        return Err(Error::InvalidImage);
+    }
+    let bytes = prefix_mut(scratch, probe.len)?;
+    if !bytes.is_empty() {
+        flash.read(start, bytes).map_err(Error::Flash)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_boot_target<F: ReadNorFlash>(
@@ -1323,6 +1339,65 @@ mod tests {
                 &mut LargeSigVerifier,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn reads_payload_probe_and_rejects_out_of_bounds_or_short_scratch() {
+        let mut flash = MemFlash::<256>::new();
+        let header = image_header_bytes(16, 0);
+        let payload = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        flash.program_erased(0, &header);
+        flash.program_erased(IMAGE_HEADER_SIZE as u32, &payload);
+        let mut scratch = [0u8; 64];
+        let image = validate_image_in_area(&mut flash, 0, 256, &mut scratch).unwrap();
+
+        read_payload_probe(
+            &mut flash,
+            &image,
+            crate::boot::PayloadProbe { offset: 4, len: 6 },
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(&scratch[..6], &[4, 5, 6, 7, 8, 9]);
+
+        read_payload_probe(
+            &mut flash,
+            &image,
+            crate::boot::PayloadProbe { offset: 16, len: 0 },
+            &mut [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_payload_probe(
+                &mut flash,
+                &image,
+                crate::boot::PayloadProbe { offset: 12, len: 5 },
+                &mut scratch,
+            ),
+            Err(Error::InvalidImage)
+        );
+        assert_eq!(
+            read_payload_probe(
+                &mut flash,
+                &image,
+                crate::boot::PayloadProbe {
+                    offset: u32::MAX,
+                    len: 1,
+                },
+                &mut scratch,
+            ),
+            Err(Error::InvalidImage)
+        );
+        assert_eq!(
+            read_payload_probe(
+                &mut flash,
+                &image,
+                crate::boot::PayloadProbe { offset: 0, len: 8 },
+                &mut [0u8; 7],
+            ),
+            Err(Error::BufferTooSmall)
         );
     }
 }
